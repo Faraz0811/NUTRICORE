@@ -1,5 +1,6 @@
 // ================================
-// 📄 add_dish_ingredients.dart (Recipe Builder Page - Supabase)
+// 📄 add_dish.dart  (Recipe Builder - Supabase)
+// Now accepts initialDishId so Dishes ➜ Recipe Builder preselects a dish
 // ================================
 
 import 'package:flutter/material.dart';
@@ -7,7 +8,10 @@ import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 class AddDishIngredientPage extends StatefulWidget {
-  const AddDishIngredientPage({Key? key}) : super(key: key);
+  /// If provided, this dish is preselected when the page opens.
+  final String? initialDishId;
+
+  const AddDishIngredientPage({Key? key, this.initialDishId}) : super(key: key);
 
   @override
   State<AddDishIngredientPage> createState() => _AddDishIngredientPageState();
@@ -65,6 +69,13 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
       setState(() {
         _ingredients = List<Map<String, dynamic>>.from(ingredientsResp);
         _dishes = List<Map<String, dynamic>>.from(dishesResp);
+
+        // ✅ Preselect a dish when navigated from Dishes list
+        if (widget.initialDishId != null &&
+            _dishes.any((d) => d['id'].toString() == widget.initialDishId)) {
+          _selectedDishId = widget.initialDishId;
+          _useExistingDish = true;
+        }
       });
     } catch (e) {
       if (mounted) {
@@ -286,7 +297,7 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
                         items: _dishes
                             .map(
                               (dish) => DropdownMenuItem<String>(
-                                value: dish['id'] as String,
+                                value: dish['id'].toString(),
                                 child: Text(
                                   '${dish['name']}'
                                   '${dish['total_servings'] != null ? ' (${dish['total_servings']} servings)' : ''}',
@@ -338,7 +349,7 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
                       items: _ingredients
                           .map(
                             (ingredient) => DropdownMenuItem<String>(
-                              value: ingredient['id'] as String,
+                              value: ingredient['id'].toString(),
                               child: Text(
                                 ingredient['ingredient_name'] as String,
                               ),
