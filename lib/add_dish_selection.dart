@@ -1,5 +1,7 @@
+// lib/add_dish_selection.dart
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'add_dish_page.dart'; // ✅ NEW: create-dish screen
 
 class AddDishSelectionPage extends StatefulWidget {
   const AddDishSelectionPage({Key? key}) : super(key: key);
@@ -95,6 +97,22 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('Dishes'), centerTitle: true),
+
+      // ✅ NEW: Add-dish FAB that opens the form and refreshes after return
+      floatingActionButton: FloatingActionButton.extended(
+        icon: const Icon(Icons.add),
+        label: const Text('Add dish'),
+        onPressed: () async {
+          final newDishId = await Navigator.push<String>(
+            context,
+            MaterialPageRoute(builder: (_) => const AddDishPage()),
+          );
+          if (newDishId != null) {
+            await _fetchDishesWithIngredients(); // refresh list
+          }
+        },
+      ),
+
       body: _dishes.isEmpty
           ? const Center(child: CircularProgressIndicator())
           : ListView.builder(
