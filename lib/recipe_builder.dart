@@ -1,9 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'add_dish.dart'; // for opening Recipe Builder with dish preselected
+import 'add_dish.dart'; // opens Recipe Builder with dish preselected
 
-/// Meal Planner (day view), grouped by Meal 1–4 with table-like rows.
+/// Meal Planner (day view), grouped by Meal 1–4 with table-like rows,
+/// and an on-page Ingredient Summary (all meals) at the bottom.
 /// Tables used:
 /// - dishes_new(id uuid, name text, total_servings int)
 /// - dishes_recipe(dish_id uuid, ingredient_id uuid, quantity_required numeric)
@@ -24,6 +25,12 @@ class _RecipeBuilderPageState extends State<RecipeBuilderPage> {
 
   // each plan: {id, plan_date, dish_id, servings, meal_no, dishes_new:{name,total_servings}}
   List<Map<String, dynamic>> _plans = [];
+
+  // ---- On-page summary state ----
+  final GlobalKey _summaryKey = GlobalKey();
+  bool _summaryLoading = false;
+  // each item: {name, unit, qty, parts:[{dish, qty}]}
+  List<Map<String, dynamic>> _summaryItems = [];
 
   @override
   void initState() {
@@ -55,6 +62,9 @@ class _RecipeBuilderPageState extends State<RecipeBuilderPage> {
       setState(() {
         _plans = List<Map<String, dynamic>>.from(rows as List);
       });
+
+      // Recompute on-page summary whenever the day’s plans change
+      await _recomputeSummary();
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(
@@ -321,13 +331,11 @@ class _RecipeBuilderPageState extends State<RecipeBuilderPage> {
         ? 1.0
         : (planServings / defaultServings);
 
-    // Fetch recipe
     final recipeRows = await _sb
         .from('dishes_recipe')
         .select('ingredient_id, quantity_required')
         .eq('dish_id', dishId);
 
-    // Resolve ingredient names/units
     final items = <Map<String, dynamic>>[];
     for (final r in recipeRows as List) {
       final ingId = r['ingredient_id'].toString();
@@ -401,6 +409,8 @@ class _RecipeBuilderPageState extends State<RecipeBuilderPage> {
                             AddDishIngredientPage(initialDishId: dishId),
                       ),
                     );
+                    // After returning, refresh plans & summary
+                    await _fetchPlansForDay();
                   },
                   icon: const Icon(Icons.restaurant_menu),
                   label: const Text('Open in Recipe Builder'),
@@ -418,24 +428,44 @@ class _RecipeBuilderPageState extends State<RecipeBuilderPage> {
     );
   }
 
-  // ---------- Daily ingredient totals with per-dish breakdown ----------
-  Future<void> _showTotalsForDay() async {
+  // ---------- Recompute the on-page summary ----------
+  Future<void> _recomputeSummary() async {
+    setState(() {
+      _summaryLoading = true;
+      _summaryItems = [];
+    });
+
     try {
-      final plans = _plans;
-      if (plans.isEmpty) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('No dishes planned for this date')),
-          );
-        }
+      if (_plans.isEmpty) {
+        setState(() => _summaryLoading = false);
         return;
       }
 
-      // Aggregate totals and breakdown: ingId -> total / per-dish map
+      // Gather dish ids
+      final dishIds = _plans
+          .map((p) => p['dish_id'].toString())
+          .toSet()
+          .toList();
+
+      // Fetch all recipes for the day's dishes in one query
+      final recipeRows = await _sb
+          .from('dishes_recipe')
+          .select('dish_id, ingredient_id, quantity_required')
+          .in_('dish_id', dishIds);
+
+      // Group recipes by dish id
+      final Map<String, List<Map<String, dynamic>>> recipeByDish = {};
+      for (final r in (recipeRows as List)) {
+        final d = r['dish_id'].toString();
+        (recipeByDish[d] ??= <Map<String, dynamic>>[]).add(r);
+      }
+
+      // Totals and per-dish breakdown
       final Map<String, double> totals = {};
       final Map<String, Map<String, double>> breakdown = {};
-      final Map<String, Map<String, dynamic>> ingMeta = {};
-      for (final p in plans) {
+      final Set<String> ingIds = {};
+
+      for (final p in _plans) {
         final dishId = p['dish_id'].toString();
         final dishName = p['dishes_new']?['name'] ?? 'Unknown dish';
         final planServings = (p['servings'] as num?)?.toDouble() ?? 1.0;
@@ -445,155 +475,89 @@ class _RecipeBuilderPageState extends State<RecipeBuilderPage> {
             ? 1.0
             : (planServings / defaultServings);
 
-        final recipeRows = await _sb
-            .from('dishes_recipe')
-            .select('ingredient_id, quantity_required')
-            .eq('dish_id', dishId);
-
-        for (final r in recipeRows as List) {
+        for (final r
+            in (recipeByDish[dishId] ?? const <Map<String, dynamic>>[])) {
           final ingId = r['ingredient_id'].toString();
           final qty = (r['quantity_required'] as num?)?.toDouble() ?? 0.0;
           final scaled = qty * ratio;
 
           totals[ingId] = (totals[ingId] ?? 0.0) + scaled;
-          breakdown.putIfAbsent(ingId, () => {});
+          (breakdown[ingId] ??= {});
           breakdown[ingId]![dishName] =
               (breakdown[ingId]![dishName] ?? 0.0) + scaled;
 
-          if (!ingMeta.containsKey(ingId)) {
-            final metaRows = await _sb
-                .from('ingredients_uuid')
-                .select('ingredient_name, unit')
-                .eq('id', ingId);
-            final meta = (metaRows is List && metaRows.isNotEmpty)
-                ? metaRows.first
-                : null;
-            ingMeta[ingId] = {
-              'name': meta?['ingredient_name'] ?? 'Unknown',
-              'unit': (meta?['unit'] ?? '').toString(),
-            };
-          }
+          ingIds.add(ingId);
         }
       }
 
-      // Build sorted list
+      // Resolve ingredient meta for all used ingredients
+      final Map<String, Map<String, dynamic>> ingMeta = {};
+      if (ingIds.isNotEmpty) {
+        final metas = await _sb
+            .from('ingredients_uuid')
+            .select('id, ingredient_name, unit')
+            .in_('id', ingIds.toList());
+        for (final m in (metas as List)) {
+          ingMeta[m['id'].toString()] = {
+            'name': m['ingredient_name'] ?? 'Unknown',
+            'unit': (m['unit'] ?? '').toString(),
+          };
+        }
+      }
+
+      // Build items for display
       final items =
           totals.entries.map((e) {
-            final meta = ingMeta[e.key]!;
+            final meta = ingMeta[e.key] ?? {'name': 'Unknown', 'unit': ''};
             final unit = (meta['unit'] ?? '').toString().toLowerCase();
+
             double v = e.value;
             if (['pc', 'pcs', 'piece', 'pieces'].contains(unit)) {
               v = v.roundToDouble();
             } else {
               v = double.parse(v.toStringAsFixed(2));
             }
-            // Per-dish breakdown items
-            final parts = breakdown[e.key]!..removeWhere((_, q) => q == 0);
-            final dishParts =
-                parts!.entries
-                    .map(
-                      (d) => {
-                        'dish': d.key,
-                        'qty': (['pc', 'pcs', 'piece', 'pieces'].contains(unit))
-                            ? d.value.roundToDouble()
-                            : double.parse(d.value.toStringAsFixed(2)),
-                      },
-                    )
-                    .toList()
-                  ..sort(
-                    (a, b) =>
-                        (a['dish'] as String).compareTo(b['dish'] as String),
-                  );
+
+            final partsMap = breakdown[e.key] ?? {};
+            final partsList =
+                partsMap.entries.map((kv) {
+                  double q = kv.value;
+                  if (['pc', 'pcs', 'piece', 'pieces'].contains(unit)) {
+                    q = q.roundToDouble();
+                  } else {
+                    q = double.parse(q.toStringAsFixed(2));
+                  }
+                  return {'dish': kv.key, 'qty': q};
+                }).toList()..sort(
+                  (a, b) =>
+                      (a['dish'] as String).compareTo(b['dish'] as String),
+                );
 
             return {
               'name': meta['name'],
               'unit': meta['unit'],
               'qty': v,
-              'parts': dishParts,
+              'parts': partsList,
             };
           }).toList()..sort(
             (a, b) => (a['name'] as String).compareTo(b['name'] as String),
           );
 
-      if (!mounted) return;
-      await showModalBottomSheet(
-        context: context,
-        isScrollControlled: true,
-        builder: (_) => Padding(
-          padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                'Ingredient summary for ${_ymd(_day)}',
-                style: Theme.of(context).textTheme.titleMedium,
-              ),
-              const SizedBox(height: 12),
-              if (items.isEmpty)
-                const Padding(
-                  padding: EdgeInsets.all(16),
-                  child: Text('No ingredients required.'),
-                )
-              else
-                Flexible(
-                  child: ListView.builder(
-                    shrinkWrap: true,
-                    itemCount: items.length,
-                    itemBuilder: (_, i) {
-                      final it = items[i];
-                      final parts = (it['parts'] as List)
-                          .cast<Map<String, dynamic>>();
-                      return ExpansionTile(
-                        tilePadding: const EdgeInsets.symmetric(horizontal: 8),
-                        title: Text(it['name'].toString()),
-                        trailing: Text('${it['qty']} ${it['unit'] ?? ''}'),
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.only(
-                              left: 16,
-                              right: 8,
-                              bottom: 8,
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: parts
-                                  .map(
-                                    (p) => Padding(
-                                      padding: const EdgeInsets.symmetric(
-                                        vertical: 2,
-                                      ),
-                                      child: Row(
-                                        mainAxisAlignment:
-                                            MainAxisAlignment.spaceBetween,
-                                        children: [
-                                          Text(p['dish'].toString()),
-                                          Text('${p['qty']}'),
-                                        ],
-                                      ),
-                                    ),
-                                  )
-                                  .toList(),
-                            ),
-                          ),
-                        ],
-                      );
-                    },
-                  ),
-                ),
-            ],
-          ),
-        ),
-      );
+      setState(() {
+        _summaryItems = items;
+        _summaryLoading = false;
+      });
     } catch (e) {
       if (mounted) {
+        setState(() => _summaryLoading = false);
         ScaffoldMessenger.of(
           context,
-        ).showSnackBar(SnackBar(content: Text('Totals failed: $e')));
+        ).showSnackBar(SnackBar(content: Text('Summary failed: $e')));
       }
     }
   }
 
-  // ---------- UI ----------
+  // ---------- UI helpers ----------
 
   Widget _sectionHeader(String title) => Container(
     width: double.infinity,
@@ -703,6 +667,82 @@ class _RecipeBuilderPageState extends State<RecipeBuilderPage> {
     );
   }
 
+  Widget _summarySection() {
+    return Card(
+      key: _summaryKey,
+      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _sectionHeader('INGREDIENT SUMMARY (ALL MEALS)'),
+            if (_summaryLoading)
+              const Padding(
+                padding: EdgeInsets.all(16),
+                child: Center(child: CircularProgressIndicator()),
+              )
+            else if (_summaryItems.isEmpty)
+              const Padding(
+                padding: EdgeInsets.all(16),
+                child: Text('No ingredients required for this date'),
+              )
+            else
+              ListView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                itemCount: _summaryItems.length,
+                itemBuilder: (_, i) {
+                  final it = _summaryItems[i];
+                  final parts = (it['parts'] as List)
+                      .cast<Map<String, dynamic>>();
+                  return ExpansionTile(
+                    tilePadding: const EdgeInsets.symmetric(horizontal: 16),
+                    title: Text(it['name'].toString()),
+                    trailing: Text('${it['qty']} ${it['unit'] ?? ''}'),
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.only(
+                          left: 16,
+                          right: 16,
+                          bottom: 12,
+                        ),
+                        child: Column(
+                          children: parts
+                              .map(
+                                (p) => Row(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Expanded(child: Text(p['dish'].toString())),
+                                    Text('${p['qty']}'),
+                                  ],
+                                ),
+                              )
+                              .toList(),
+                        ),
+                      ),
+                    ],
+                  );
+                },
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _scrollToSummary() async {
+    final ctx = _summaryKey.currentContext;
+    if (ctx != null) {
+      await Scrollable.ensureVisible(
+        ctx,
+        duration: const Duration(milliseconds: 450),
+        curve: Curves.easeInOut,
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     // Group plans by meal_no (1..4)
@@ -723,9 +763,9 @@ class _RecipeBuilderPageState extends State<RecipeBuilderPage> {
         title: const Text('Meal Planner'),
         actions: [
           IconButton(
-            tooltip: 'View ingredient summary',
+            tooltip: 'Jump to ingredient summary',
             icon: const Icon(Icons.list_alt),
-            onPressed: _showTotalsForDay,
+            onPressed: _scrollToSummary,
           ),
         ],
       ),
@@ -736,7 +776,7 @@ class _RecipeBuilderPageState extends State<RecipeBuilderPage> {
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
-          : Column(
+          : ListView(
               children: [
                 // Date header
                 Padding(
@@ -745,11 +785,11 @@ class _RecipeBuilderPageState extends State<RecipeBuilderPage> {
                     children: [
                       IconButton(
                         icon: const Icon(Icons.chevron_left),
-                        onPressed: () {
+                        onPressed: () async {
                           setState(
                             () => _day = _day.subtract(const Duration(days: 1)),
                           );
-                          _fetchPlansForDay();
+                          await _fetchPlansForDay();
                         },
                       ),
                       Expanded(
@@ -775,28 +815,27 @@ class _RecipeBuilderPageState extends State<RecipeBuilderPage> {
                       ),
                       IconButton(
                         icon: const Icon(Icons.chevron_right),
-                        onPressed: () {
+                        onPressed: () async {
                           setState(
                             () => _day = _day.add(const Duration(days: 1)),
                           );
-                          _fetchPlansForDay();
+                          await _fetchPlansForDay();
                         },
                       ),
                     ],
                   ),
                 ),
+
                 const SizedBox(height: 8),
 
-                Expanded(
-                  child: ListView(
-                    children: [
-                      _mealSection(1, byMeal[1] ?? const []),
-                      _mealSection(2, byMeal[2] ?? const []),
-                      _mealSection(3, byMeal[3] ?? const []),
-                      _mealSection(4, byMeal[4] ?? const []),
-                    ],
-                  ),
-                ),
+                _mealSection(1, byMeal[1] ?? const []),
+                _mealSection(2, byMeal[2] ?? const []),
+                _mealSection(3, byMeal[3] ?? const []),
+                _mealSection(4, byMeal[4] ?? const []),
+
+                // On-page summary card
+                _summarySection(),
+                const SizedBox(height: 80), // breathing room above bottom FAB
               ],
             ),
     );
