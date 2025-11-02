@@ -1,10 +1,11 @@
 // ================================
-// 📄 add_dish.dart  (Recipe Builder - Supabase, robust add path)
+// 📄 add_dish.dart  (Recipe Builder - Supabase, UX & delete fixes)
 // - Accepts initialDishId to preselect a dish
 // - Shows current ingredients for selected dish
-// - Add / Edit / Delete ingredients (manual update-or-insert path)
-// - Scale servings and persist quantities & default servings
-// - Debug prints prefixed with [RB] to help trace actions
+// - Add / Edit / Delete ingredients (predictable update-or-insert path)
+// - Servings scaling (updates quantities & default servings)
+// - ✅ Validation only shows when needed (no red boxes by default)
+// - ✅ Delete with confirm dialog + swipe-to-delete + clear error feedback
 // ================================
 
 import 'package:flutter/material.dart';
@@ -42,6 +43,9 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
   bool _loadingLookups = true;
   bool _loadingItems = false;
   bool _saving = false;
+
+  // Validation visibility control
+  AutovalidateMode _autoValidate = AutovalidateMode.disabled;
 
   // Current recipe items for selected dish
   // each: {ingredient_id, name, unit, qty}
@@ -85,16 +89,14 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
       );
       final dishes = List<Map<String, dynamic>>.from(dishesResp as List);
 
-      String? selectedId = _selectedDishId;
-      if (selectedId == null && widget.initialDishId != null) {
-        selectedId = widget.initialDishId;
-      }
+      String? selectedId = _selectedDishId ?? widget.initialDishId;
       selectedId ??= dishes.isNotEmpty ? dishes.first['id'].toString() : null;
 
       setState(() {
         _ingredients = ingredients;
         _dishes = dishes;
         _selectedDishId = selectedId;
+        _autoValidate = AutovalidateMode.disabled; // hide errors on fresh load
       });
 
       if (_selectedDishId != null) {
@@ -124,6 +126,7 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
       _editingIndex = null;
       _selectedIngredientId = null;
       _qtyCtrl.clear();
+      _autoValidate = AutovalidateMode.disabled; // hide errors when clearing
     });
 
     try {
@@ -152,7 +155,6 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
       }
 
       setState(() => _currentItems = items);
-      debugPrint('[RB] Loaded ${items.length} recipe items for dish $dishId');
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -209,6 +211,7 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
       _editingIndex = null;
       _selectedIngredientId = null;
       _qtyCtrl.clear();
+      _autoValidate = AutovalidateMode.disabled; // hide errors on switch
     });
 
     final dish = _dishes.firstWhere(
@@ -227,6 +230,8 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
       _editingIndex = index;
       _selectedIngredientId = it['ingredient_id'].toString();
       _qtyCtrl.text = (it['qty'] as double).toString();
+      _autoValidate =
+          AutovalidateMode.disabled; // don’t show errors when editing starts
     });
   }
 
@@ -234,6 +239,7 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
     setState(() {
       _editingIndex = null;
       _selectedIngredientId = null;
+      _autoValidate = AutovalidateMode.disabled;
     });
     _qtyCtrl.clear();
     FocusScope.of(context).unfocus();
@@ -245,8 +251,10 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
     if (_saving) return;
     FocusScope.of(context).unfocus();
 
-    final ok = _formKey.currentState?.validate() ?? false;
-    if (!ok) {
+    final valid = _formKey.currentState?.validate() ?? false;
+    if (!valid) {
+      // 👉 Only now show validation messages
+      setState(() => _autoValidate = AutovalidateMode.always);
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Please fix the highlighted fields')),
       );
@@ -255,27 +263,11 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
 
     final dishId = _selectedDishId?.trim();
     final ingredientId = _selectedIngredientId?.trim();
-    if (dishId == null) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Please select a dish')));
-      return;
-    }
-    if (ingredientId == null) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Select an ingredient')));
-      return;
-    }
-
     final qty = double.parse(_qtyCtrl.text.trim().replaceAll(',', '.'));
-    debugPrint(
-      '[RB] Saving dish=$dishId ing=$ingredientId qty=$qty (editIndex=$_editingIndex)',
-    );
 
     setState(() => _saving = true);
     try {
-      // Manual "update-or-insert" (more predictable than upsert if index missing)
+      // Update-or-insert (predictable and RLS-friendly)
       final existing = await _client
           .from('dishes_recipe')
           .select('dish_id, ingredient_id')
@@ -283,14 +275,12 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
           .eq('ingredient_id', ingredientId);
 
       if (existing is List && existing.isNotEmpty) {
-        debugPrint('[RB] Row exists -> UPDATE');
         await _client
             .from('dishes_recipe')
             .update({'quantity_required': qty})
             .eq('dish_id', dishId)
             .eq('ingredient_id', ingredientId);
       } else {
-        debugPrint('[RB] Row not found -> INSERT');
         await _client.from('dishes_recipe').insert({
           'dish_id': dishId,
           'ingredient_id': ingredientId,
@@ -298,8 +288,7 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
         });
       }
 
-      await _loadRecipeItems(dishId);
-
+      await _loadRecipeItems(dishId!); // refresh list immediately
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -309,9 +298,8 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
           ),
         );
       }
-      _exitEditMode();
+      _exitEditMode(); // clears fields + hides errors
     } catch (e) {
-      debugPrint('[RB] Save failed: $e');
       if (mounted) {
         ScaffoldMessenger.of(
           context,
@@ -322,6 +310,31 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
     }
   }
 
+  Future<void> _confirmAndDelete(String ingredientId, String name) async {
+    final ok =
+        await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Remove ingredient?'),
+            content: Text('Delete "$name" from this recipe?'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Delete'),
+              ),
+            ],
+          ),
+        ) ??
+        false;
+    if (!ok) return;
+
+    await _deleteIngredient(ingredientId);
+  }
+
   Future<void> _deleteIngredient(String ingredientId) async {
     if (_selectedDishId == null) return;
     try {
@@ -330,14 +343,21 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
           .delete()
           .eq('dish_id', _selectedDishId)
           .eq('ingredient_id', ingredientId);
+
+      // Remove locally for instant feedback; also reload to be safe
+      setState(() {
+        _currentItems.removeWhere((e) => e['ingredient_id'] == ingredientId);
+      });
       await _loadRecipeItems(_selectedDishId!);
+
       if (mounted) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(const SnackBar(content: Text('Ingredient deleted')));
       }
     } catch (e) {
-      debugPrint('[RB] Delete failed: $e');
+      // If this shows “new row violates row-level security policy”,
+      // you need a DELETE policy on public.dishes_recipe.
       if (mounted) {
         ScaffoldMessenger.of(
           context,
@@ -364,9 +384,6 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
     }
 
     final ratio = target / _baseServings;
-    debugPrint(
-      '[RB] Scaling from $_baseServings to $target (x$ratio) for dish $_selectedDishId',
-    );
 
     for (final it in _currentItems) {
       final newQty = _roundForUnit((it['qty'] as double) * ratio, it['unit']);
@@ -375,7 +392,7 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
           .update({'quantity_required': newQty})
           .eq('dish_id', _selectedDishId)
           .eq('ingredient_id', it['ingredient_id']);
-      it['qty'] = newQty;
+      it['qty'] = newQty; // keep UI in sync
     }
 
     await _client
@@ -407,7 +424,7 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
               padding: const EdgeInsets.all(16.0),
               child: Form(
                 key: _formKey,
-                autovalidateMode: AutovalidateMode.onUserInteraction,
+                autovalidateMode: _autoValidate, // ✅ controlled validation
                 child: Column(
                   children: [
                     // Toggle: use existing vs create new
@@ -645,7 +662,8 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
                               itemCount: _currentItems.length,
                               itemBuilder: (_, i) {
                                 final it = _currentItems[i];
-                                return ListTile(
+
+                                final tile = ListTile(
                                   title: Text(it['name'].toString()),
                                   subtitle: Text(
                                     'Qty: ${it['qty']} ${it['unit']}',
@@ -661,12 +679,66 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
                                       IconButton(
                                         tooltip: 'Delete',
                                         icon: const Icon(Icons.delete_outline),
-                                        onPressed: () => _deleteIngredient(
+                                        onPressed: () => _confirmAndDelete(
                                           it['ingredient_id'].toString(),
+                                          it['name'].toString(),
                                         ),
                                       ),
                                     ],
                                   ),
+                                );
+
+                                // Also allow swipe-to-delete on touch devices
+                                return Dismissible(
+                                  key: ValueKey(
+                                    '${_selectedDishId}_${it['ingredient_id']}',
+                                  ),
+                                  direction: DismissDirection.endToStart,
+                                  background: Container(
+                                    alignment: Alignment.centerRight,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 16,
+                                    ),
+                                    color: Colors.red.shade100,
+                                    child: const Icon(
+                                      Icons.delete,
+                                      color: Colors.red,
+                                    ),
+                                  ),
+                                  confirmDismiss: (_) async {
+                                    final ok =
+                                        await showDialog<bool>(
+                                          context: context,
+                                          builder: (ctx) => AlertDialog(
+                                            title: const Text(
+                                              'Remove ingredient?',
+                                            ),
+                                            content: Text(
+                                              'Delete "${it['name']}" from this recipe?',
+                                            ),
+                                            actions: [
+                                              TextButton(
+                                                onPressed: () =>
+                                                    Navigator.pop(ctx, false),
+                                                child: const Text('Cancel'),
+                                              ),
+                                              ElevatedButton(
+                                                onPressed: () =>
+                                                    Navigator.pop(ctx, true),
+                                                child: const Text('Delete'),
+                                              ),
+                                            ],
+                                          ),
+                                        ) ??
+                                        false;
+                                    return ok;
+                                  },
+                                  onDismissed: (_) async {
+                                    await _deleteIngredient(
+                                      it['ingredient_id'].toString(),
+                                    );
+                                  },
+                                  child: tile,
                                 );
                               },
                             ),
