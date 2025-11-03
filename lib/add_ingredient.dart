@@ -64,12 +64,11 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
   Future<void> _fetchIngredients() async {
     setState(() => _loading = true);
     try {
+      // IMPORTANT for Supabase/Postgrest v1.x:
+      // Use select() with NO column list → gives a builder with .eq/.ilike
       var query = Supabase.instance.client
           .from('ingredients_uuid')
-          .select(
-            'id, ingredient_name, unit, cost_per_unit, vendor_id, storage_type, category',
-          )
-          .order('ingredient_name', ascending: true);
+          .select(); // no columns here
 
       if (_filterCategory?.isNotEmpty ?? false) {
         query = query.eq('category', _filterCategory);
@@ -80,6 +79,9 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
       if (_filterStorage?.isNotEmpty ?? false) {
         query = query.eq('storage_type', _filterStorage);
       }
+
+      // Apply order LAST (after filters)
+      query = query.order('ingredient_name', ascending: true);
 
       final response = await query;
       setState(() {
@@ -109,7 +111,7 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
 
     final name = _ingredientNameController.text.trim();
     final costText = _costController.text.trim().replaceAll(',', '.');
-    final cost = double.tryParse(costText);
+    final cost = costText.isEmpty ? null : double.tryParse(costText);
     final vendor = _vendorController.text.trim();
 
     final data = {
@@ -338,9 +340,7 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
                             validator: (v) {
                               final t = (v ?? '').trim();
                               if (t.isEmpty) return 'Enter a name';
-                              if (t.length < 2) {
-                                return 'Name is too short';
-                              }
+                              if (t.length < 2) return 'Name is too short';
                               return null;
                             },
                           ),
