@@ -65,10 +65,10 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
     setState(() => _loading = true);
     try {
       // IMPORTANT for Supabase/Postgrest v1.x:
-      // Use select() with NO column list → gives a builder with .eq/.ilike
+      // Use select() with NO column list so the builder supports .eq/.ilike
       var query = Supabase.instance.client
           .from('ingredients_uuid')
-          .select(); // no columns here
+          .select(); // no explicit columns
 
       if (_filterCategory?.isNotEmpty ?? false) {
         query = query.eq('category', _filterCategory);
@@ -80,10 +80,9 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
         query = query.eq('storage_type', _filterStorage);
       }
 
-      // Apply order LAST (after filters)
-      query = query.order('ingredient_name', ascending: true);
+      // ⬅️ Do NOT reassign to `query` here (order returns a TransformBuilder).
+      final response = await query.order('ingredient_name', ascending: true);
 
-      final response = await query;
       setState(() {
         _ingredients = List<Map<String, dynamic>>.from(response as List);
       });
