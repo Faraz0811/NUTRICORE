@@ -64,11 +64,8 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
   Future<void> _fetchIngredients() async {
     setState(() => _loading = true);
     try {
-      // IMPORTANT for Supabase/Postgrest v1.x:
-      // Use select() with NO column list so the builder supports .eq/.ilike
-      var query = Supabase.instance.client
-          .from('ingredients_uuid')
-          .select(); // no explicit columns
+      // v1.x-safe: select() with NO column list → builder has .eq/.ilike
+      var query = Supabase.instance.client.from('ingredients_uuid').select();
 
       if (_filterCategory?.isNotEmpty ?? false) {
         query = query.eq('category', _filterCategory);
@@ -80,9 +77,7 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
         query = query.eq('storage_type', _filterStorage);
       }
 
-      // ⬅️ Do NOT reassign to `query` here (order returns a TransformBuilder).
       final response = await query.order('ingredient_name', ascending: true);
-
       setState(() {
         _ingredients = List<Map<String, dynamic>>.from(response as List);
       });
@@ -170,34 +165,81 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
     });
   }
 
-  // ---------------- DELETE INGREDIENT ----------------
+  // ---------------- DELETE INGREDIENT (unlink then delete) ----------------
   Future<void> _deleteIngredient(String id) async {
-    final confirm =
-        await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: const Text('Delete ingredient?'),
-            content: const Text('This cannot be undone.'),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('Cancel'),
-              ),
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: const Text('Delete'),
-              ),
-            ],
-          ),
-        ) ??
-        false;
-    if (!confirm) return;
-
     try {
+      // 1) Where is this ingredient used?
+      final refs = await Supabase.instance.client
+          .from('dishes_recipe')
+          .select('dish_id, dishes_new(name)')
+          .eq('ingredient_id', id);
+
+      final uses = List<Map<String, dynamic>>.from(
+        refs as List? ?? const <Map<String, dynamic>>[],
+      );
+      final refCount = uses.length;
+
+      final dishNames =
+          uses
+              .map((r) => (r['dishes_new']?['name'] ?? 'Unknown').toString())
+              .toSet()
+              .toList()
+            ..sort();
+
+      // 2) Confirm with the user
+      final proceed =
+          await showDialog<bool>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: const Text('Delete ingredient?'),
+              content: refCount == 0
+                  ? const Text(
+                      'This ingredient is not used in any recipe. Delete it?',
+                    )
+                  : SingleChildScrollView(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'This ingredient is used in $refCount recipe item(s). '
+                            'It will be removed from these dishes:',
+                          ),
+                          const SizedBox(height: 8),
+                          ...dishNames.take(10).map((n) => Text('• $n')),
+                          if (dishNames.length > 10)
+                            Text('…and ${dishNames.length - 10} more'),
+                        ],
+                      ),
+                    ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: const Text('Cancel'),
+                ),
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, true),
+                  child: const Text('Delete'),
+                ),
+              ],
+            ),
+          ) ??
+          false;
+      if (!proceed) return;
+
+      // 3) Unlink from recipes first (so FK doesn't block us)
+      if (refCount > 0) {
+        await Supabase.instance.client
+            .from('dishes_recipe')
+            .delete()
+            .eq('ingredient_id', id);
+      }
+
+      // 4) Delete the ingredient itself
       await Supabase.instance.client
           .from('ingredients_uuid')
           .delete()
           .eq('id', id);
+
       if (mounted) {
         ScaffoldMessenger.of(
           context,
