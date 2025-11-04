@@ -19,16 +19,17 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
 
   List<Map<String, dynamic>> _dishes = [];
   bool _loading = false;
+  String? _loadError;
 
   static const _mealOptions = ['All', 'Breakfast', 'Lunch', 'Dinner', 'Snack'];
 
   @override
   void initState() {
     super.initState();
-    _fetch();
     _searchCtrl.addListener(() {
       setState(() => _search = _searchCtrl.text.trim().toLowerCase());
     });
+    _fetch();
   }
 
   @override
@@ -44,35 +45,60 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
   }
 
   Future<void> _fetch() async {
-    setState(() => _loading = true);
-
-    final resp = await _client
-        .from('dishes_new')
-        .select('id, name, total_servings, meal_types, cuisine_tags')
-        .order('name', ascending: true);
-
-    final dishes = List<Map<String, dynamic>>.from(resp);
-
-    // attach lightweight ingredient summary (comma‑separated names)
-    for (final dish in dishes) {
-      final rec = await _client
-          .from('dishes_recipe')
-          .select('ingredients_uuid(ingredient_name)')
-          .eq('dish_id', dish['id']);
-      final items = List<Map<String, dynamic>>.from(rec);
-      final names = <String>[];
-      for (final it in items) {
-        final ing = (it['ingredients_uuid'] ?? {}) as Map<String, dynamic>;
-        final n = (ing['ingredient_name'] ?? '').toString();
-        if (n.isNotEmpty) names.add(n);
-      }
-      dish['ingredients_join'] = names.join(', ');
-    }
-
     setState(() {
-      _dishes = dishes;
-      _loading = false;
+      _loading = true;
+      _loadError = null;
     });
+
+    try {
+      // Single joined query – avoids N+1 requests
+      final resp = await _client
+          .from('dishes_new')
+          .select('''
+            id,
+            name,
+            total_servings,
+            meal_types,
+            cuisine_tags,
+            dishes_recipe (
+              ingredients_uuid (
+                ingredient_name
+              )
+            )
+            ''')
+          .order('name', ascending: true);
+
+      final rows = List<Map<String, dynamic>>.from(resp);
+
+      // Build a comma-separated ingredient list on each dish
+      for (final d in rows) {
+        final dr = List<Map<String, dynamic>>.from(
+          d['dishes_recipe'] ?? const [],
+        );
+        final names = <String>[];
+        for (final r in dr) {
+          final ing = (r['ingredients_uuid'] ?? {}) as Map<String, dynamic>;
+          final n = (ing['ingredient_name'] ?? '').toString();
+          if (n.isNotEmpty) names.add(n);
+        }
+        d['ingredients_join'] = names.join(', ');
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _dishes = rows;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadError = e.toString();
+      });
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Failed to load dishes: $e')));
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
   }
 
   List<Map<String, dynamic>> get _filtered {
@@ -164,10 +190,8 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
                 ],
               ),
               const SizedBox(height: 6),
-
               if (ingredients.isNotEmpty)
                 Text(ingredients, maxLines: 2, overflow: TextOverflow.ellipsis),
-
               const SizedBox(height: 8),
               _mealChips(meals),
               const SizedBox(height: 4),
@@ -199,40 +223,61 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
 
     return Scaffold(
       appBar: AppBar(title: const Text('Dishes'), centerTitle: true),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : Column(
-              children: [
-                const SizedBox(height: 8),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  child: TextField(
-                    controller: _searchCtrl,
-                    decoration: InputDecoration(
-                      prefixIcon: const Icon(Icons.search),
-                      hintText: 'Search dishes or ingredients…',
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                    ),
-                  ),
+      body: Column(
+        children: [
+          const SizedBox(height: 8),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: TextField(
+              controller: _searchCtrl,
+              decoration: InputDecoration(
+                prefixIcon: const Icon(Icons.search),
+                hintText: 'Search dishes or ingredients…',
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
                 ),
-                const SizedBox(height: 8),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  child: _mealFilterBar(),
-                ),
-                const SizedBox(height: 8),
-                Expanded(
-                  child: list.isEmpty
-                      ? const Center(child: Text('No dishes found'))
-                      : ListView.builder(
-                          itemCount: list.length,
-                          itemBuilder: (_, i) => _buildDishCard(list[i]),
-                        ),
-                ),
-              ],
+              ),
             ),
+          ),
+          const SizedBox(height: 8),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: _mealFilterBar(),
+          ),
+          const SizedBox(height: 8),
+          Expanded(
+            child: _loading
+                ? const Center(child: CircularProgressIndicator())
+                : _loadError != null
+                ? Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Text('Couldn’t load dishes.'),
+                        const SizedBox(height: 8),
+                        Text(
+                          _loadError!,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: Colors.grey),
+                        ),
+                        const SizedBox(height: 12),
+                        OutlinedButton.icon(
+                          onPressed: _fetch,
+                          icon: const Icon(Icons.refresh),
+                          label: const Text('Retry'),
+                        ),
+                      ],
+                    ),
+                  )
+                : list.isEmpty
+                ? const Center(child: Text('No dishes found'))
+                : ListView.builder(
+                    itemCount: list.length,
+                    itemBuilder: (_, i) => _buildDishCard(list[i]),
+                  ),
+          ),
+        ],
+      ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: () async {
           await Navigator.of(
