@@ -1,9 +1,5 @@
-import 'add_ingredient.dart';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'view_ingredients.dart';
-import 'add_dish.dart';
-import 'add_dish_ingredients.dart';
 import 'home_navigation.dart';
 
 void main() async {
