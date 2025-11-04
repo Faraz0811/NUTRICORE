@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 class AddIngredientPage extends StatefulWidget {
@@ -12,21 +11,21 @@ class AddIngredientPage extends StatefulWidget {
 class _AddIngredientPageState extends State<AddIngredientPage> {
   final _formKey = GlobalKey<FormState>();
 
-  final TextEditingController _ingredientNameController =
-      TextEditingController();
-  final TextEditingController _costController = TextEditingController();
-  final TextEditingController _vendorController = TextEditingController();
+  final _ingredientNameController = TextEditingController();
+  final _costController = TextEditingController();
+  final _vendorController = TextEditingController();
 
   String? _selectedUnit;
   String? _selectedStorage;
   String? _selectedCategory;
+
+  // Filters
+  String? _filterName;
   String? _filterCategory;
   String? _filterVendor;
   String? _filterStorage;
-  String? _editingId;
 
-  bool _loading = false;
-  bool _saving = false;
+  String? _editingId;
 
   List<Map<String, dynamic>> _ingredients = [];
 
@@ -52,103 +51,83 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
     _fetchIngredients();
   }
 
-  @override
-  void dispose() {
-    _ingredientNameController.dispose();
-    _costController.dispose();
-    _vendorController.dispose();
-    super.dispose();
-  }
-
-  // ---------------- FETCH INGREDIENTS ----------------
+  // ---------------- FETCH INGREDIENTS (works with postgrest v1) ----------------
   Future<void> _fetchIngredients() async {
-    setState(() => _loading = true);
+    var query = Supabase.instance.client
+        .from('ingredients_uuid')
+        .select()
+        .order('ingredient_name', ascending: true);
+
+    // Use .filter() so it compiles with your current postgrest version.
+    if (_filterName?.isNotEmpty ?? false) {
+      query = query.filter(
+        'ingredient_name',
+        'ilike',
+        '%${_filterName!.trim()}%',
+      );
+    }
+    if (_filterCategory?.isNotEmpty ?? false) {
+      query = query.filter('category', 'eq', _filterCategory);
+    }
+    if (_filterVendor?.isNotEmpty ?? false) {
+      query = query.filter('vendor_id', 'ilike', '%${_filterVendor!.trim()}%');
+    }
+    if (_filterStorage?.isNotEmpty ?? false) {
+      query = query.filter('storage_type', 'eq', _filterStorage);
+    }
+
     try {
-      // v1.x-safe: select() with NO column list → builder has .eq/.ilike
-      var query = Supabase.instance.client.from('ingredients_uuid').select();
-
-      if (_filterCategory?.isNotEmpty ?? false) {
-        query = query.eq('category', _filterCategory);
-      }
-      if (_filterVendor?.isNotEmpty ?? false) {
-        query = query.ilike('vendor_id', '%$_filterVendor%');
-      }
-      if (_filterStorage?.isNotEmpty ?? false) {
-        query = query.eq('storage_type', _filterStorage);
-      }
-
-      final response = await query.order('ingredient_name', ascending: true);
+      final response = await query;
       setState(() {
-        _ingredients = List<Map<String, dynamic>>.from(response as List);
+        _ingredients = List<Map<String, dynamic>>.from(response);
       });
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Load failed: $e')));
-      }
-    } finally {
-      if (mounted) setState(() => _loading = false);
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Load failed: $e')));
     }
   }
 
   // ---------------- ADD OR UPDATE INGREDIENT ----------------
   Future<void> _addOrUpdateIngredient() async {
-    if (_saving) return;
+    final name = _ingredientNameController.text.trim();
+    final cost = double.tryParse(_costController.text.trim()) ?? 0.0;
+    final vendor = _vendorController.text.trim();
 
-    if (!_formKey.currentState!.validate()) {
+    if (name.isEmpty || _selectedUnit == null) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Please fix the highlighted fields')),
+        const SnackBar(content: Text('Please fill name and unit')),
       );
       return;
     }
 
-    final name = _ingredientNameController.text.trim();
-    final costText = _costController.text.trim().replaceAll(',', '.');
-    final cost = costText.isEmpty ? null : double.tryParse(costText);
-    final vendor = _vendorController.text.trim();
-
     final data = {
       'ingredient_name': name,
       'unit': _selectedUnit,
-      'cost_per_unit': cost,
+      'cost_per_unit': cost == 0.0 ? null : cost,
       'vendor_id': vendor.isEmpty ? null : vendor,
       'storage_type': _selectedStorage,
       'category': _selectedCategory,
     };
 
-    setState(() => _saving = true);
     try {
       if (_editingId == null) {
         await Supabase.instance.client.from('ingredients_uuid').insert(data);
-        if (mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(const SnackBar(content: Text('Ingredient added')));
-        }
       } else {
-        final id = _editingId!.trim();
         await Supabase.instance.client
             .from('ingredients_uuid')
             .update(data)
-            .eq('id', id);
-        if (mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(const SnackBar(content: Text('Ingredient updated')));
-        }
+            .eq('id', _editingId!)
+            .select();
       }
-
       _clearForm();
       await _fetchIngredients();
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Save failed: $e')));
-      }
-    } finally {
-      if (mounted) setState(() => _saving = false);
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Save failed: $e')));
     }
   }
 
@@ -165,107 +144,39 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
     });
   }
 
-  // ---------------- DELETE INGREDIENT (unlink then delete) ----------------
+  // ---------------- DELETE INGREDIENT ----------------
   Future<void> _deleteIngredient(String id) async {
+    // You already configured ON DELETE CASCADE on dishes_recipe → safe to delete.
     try {
-      // 1) Where is this ingredient used?
-      final refs = await Supabase.instance.client
-          .from('dishes_recipe')
-          .select('dish_id, dishes_new(name)')
-          .eq('ingredient_id', id);
-
-      final uses = List<Map<String, dynamic>>.from(
-        refs as List? ?? const <Map<String, dynamic>>[],
-      );
-      final refCount = uses.length;
-
-      final dishNames =
-          uses
-              .map((r) => (r['dishes_new']?['name'] ?? 'Unknown').toString())
-              .toSet()
-              .toList()
-            ..sort();
-
-      // 2) Confirm with the user
-      final proceed =
-          await showDialog<bool>(
-            context: context,
-            builder: (ctx) => AlertDialog(
-              title: const Text('Delete ingredient?'),
-              content: refCount == 0
-                  ? const Text(
-                      'This ingredient is not used in any recipe. Delete it?',
-                    )
-                  : SingleChildScrollView(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'This ingredient is used in $refCount recipe item(s). '
-                            'It will be removed from these dishes:',
-                          ),
-                          const SizedBox(height: 8),
-                          ...dishNames.take(10).map((n) => Text('• $n')),
-                          if (dishNames.length > 10)
-                            Text('…and ${dishNames.length - 10} more'),
-                        ],
-                      ),
-                    ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(ctx, false),
-                  child: const Text('Cancel'),
-                ),
-                TextButton(
-                  onPressed: () => Navigator.pop(ctx, true),
-                  child: const Text('Delete'),
-                ),
-              ],
-            ),
-          ) ??
-          false;
-      if (!proceed) return;
-
-      // 3) Unlink from recipes first (so FK doesn't block us)
-      if (refCount > 0) {
-        await Supabase.instance.client
-            .from('dishes_recipe')
-            .delete()
-            .eq('ingredient_id', id);
-      }
-
-      // 4) Delete the ingredient itself
       await Supabase.instance.client
           .from('ingredients_uuid')
           .delete()
           .eq('id', id);
-
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('Ingredient deleted')));
-      }
       await _fetchIngredients();
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Deleted')));
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Delete failed: $e')));
-      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Delete failed: $e')));
     }
   }
 
   // ---------------- EDIT INGREDIENT ----------------
   void _editIngredient(Map<String, dynamic> ingredient) {
     setState(() {
-      _editingId = ingredient['id']?.toString();
+      _editingId = ingredient['id'];
       _ingredientNameController.text = ingredient['ingredient_name'] ?? '';
-      _selectedUnit = ingredient['unit']?.toString();
-      final cp = ingredient['cost_per_unit'];
-      _costController.text = (cp == null) ? '' : '$cp';
-      _vendorController.text = ingredient['vendor_id']?.toString() ?? '';
-      _selectedStorage = ingredient['storage_type']?.toString();
-      _selectedCategory = ingredient['category']?.toString();
+      _selectedUnit = ingredient['unit'];
+      _costController.text = (ingredient['cost_per_unit'] != null)
+          ? ingredient['cost_per_unit'].toString()
+          : '';
+      _vendorController.text = ingredient['vendor_id'] ?? '';
+      _selectedStorage = ingredient['storage_type'];
+      _selectedCategory = ingredient['category'];
     });
   }
 
@@ -274,289 +185,230 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('Ingredients')),
-      body: SafeArea(
-        child: CustomScrollView(
-          slivers: [
-            // ---------- Filters + Form ----------
-            SliverToBoxAdapter(
-              child: Padding(
-                padding: const EdgeInsets.all(16.0),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    // ---------------- FILTER SECTION ----------------
-                    Container(
-                      padding: const EdgeInsets.symmetric(vertical: 8.0),
-                      decoration: BoxDecoration(
-                        color: Colors.grey.shade100,
-                        borderRadius: BorderRadius.circular(8),
+      body: Padding(
+        padding: const EdgeInsets.all(16.0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // --------- FILTERS (now with Search name) ----------
+            Container(
+              padding: const EdgeInsets.symmetric(vertical: 8.0, horizontal: 8),
+              decoration: BoxDecoration(
+                color: Colors.grey.shade100,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Column(
+                children: [
+                  const Text(
+                    'Filter Ingredients',
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        flex: 2,
+                        child: TextFormField(
+                          decoration: const InputDecoration(
+                            labelText: 'Search name',
+                            prefixIcon: Icon(Icons.search),
+                          ),
+                          onChanged: (val) {
+                            _filterName = val;
+                            _fetchIngredients();
+                          },
+                        ),
                       ),
-                      child: Column(
-                        children: [
-                          const Text(
-                            'Filter Ingredients',
-                            style: TextStyle(fontWeight: FontWeight.bold),
-                          ),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: DropdownButtonFormField<String>(
-                                  value: _filterCategory,
-                                  hint: const Text('Filter by Category'),
-                                  onChanged: (val) => setState(() {
-                                    _filterCategory = val;
-                                    _fetchIngredients();
-                                  }),
-                                  items: _categories
-                                      .map(
-                                        (cat) => DropdownMenuItem(
-                                          value: cat,
-                                          child: Text(cat),
-                                        ),
-                                      )
-                                      .toList(),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: TextFormField(
-                                  decoration: const InputDecoration(
-                                    labelText: 'Filter by Vendor',
-                                  ),
-                                  onChanged: (val) {
-                                    _filterVendor = val.trim();
-                                    _fetchIngredients();
-                                  },
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: DropdownButtonFormField<String>(
-                                  value: _filterStorage,
-                                  hint: const Text('Filter by Storage'),
-                                  onChanged: (val) => setState(() {
-                                    _filterStorage = val;
-                                    _fetchIngredients();
-                                  }),
-                                  items: _storageTypes
-                                      .map(
-                                        (s) => DropdownMenuItem(
-                                          value: s,
-                                          child: Text(s),
-                                        ),
-                                      )
-                                      .toList(),
-                                ),
-                              ),
-                            ],
-                          ),
-                          TextButton(
-                            onPressed: () {
-                              setState(() {
-                                _filterCategory = null;
-                                _filterVendor = null;
-                                _filterStorage = null;
-                              });
-                              _fetchIngredients();
-                            },
-                            child: const Text('Clear Filters'),
-                          ),
-                        ],
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: DropdownButtonFormField<String>(
+                          value: _filterCategory,
+                          hint: const Text('Category'),
+                          onChanged: (val) {
+                            _filterCategory = val;
+                            _fetchIngredients();
+                          },
+                          items: _categories
+                              .map(
+                                (c) =>
+                                    DropdownMenuItem(value: c, child: Text(c)),
+                              )
+                              .toList(),
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 16),
-
-                    // ---------------- ADD / UPDATE SECTION ----------------
-                    Form(
-                      key: _formKey,
-                      autovalidateMode: AutovalidateMode.onUserInteraction,
-                      child: Column(
-                        children: [
-                          TextFormField(
-                            controller: _ingredientNameController,
-                            decoration: const InputDecoration(
-                              labelText: 'Ingredient Name',
-                              border: OutlineInputBorder(),
-                            ),
-                            validator: (v) {
-                              final t = (v ?? '').trim();
-                              if (t.isEmpty) return 'Enter a name';
-                              if (t.length < 2) return 'Name is too short';
-                              return null;
-                            },
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextFormField(
+                          decoration: const InputDecoration(
+                            labelText: 'Vendor contains',
                           ),
-                          const SizedBox(height: 8),
-                          DropdownButtonFormField<String>(
-                            value: _selectedUnit,
-                            hint: const Text('Select Unit'),
-                            decoration: const InputDecoration(
-                              border: OutlineInputBorder(),
-                            ),
-                            onChanged: (val) =>
-                                setState(() => _selectedUnit = val),
-                            validator: (v) =>
-                                v == null ? 'Select a unit' : null,
-                            items: _units
-                                .map(
-                                  (unit) => DropdownMenuItem(
-                                    value: unit,
-                                    child: Text(unit),
-                                  ),
-                                )
-                                .toList(),
-                          ),
-                          const SizedBox(height: 8),
-                          TextFormField(
-                            controller: _costController,
-                            decoration: const InputDecoration(
-                              labelText: 'Cost per Unit (optional)',
-                              border: OutlineInputBorder(),
-                              helperText: 'Use . or , for decimals',
-                            ),
-                            keyboardType: const TextInputType.numberWithOptions(
-                              decimal: true,
-                            ),
-                            inputFormatters: [
-                              FilteringTextInputFormatter.allow(
-                                RegExp(r'^\d*[,.]?\d{0,2}$'),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 8),
-                          TextFormField(
-                            controller: _vendorController,
-                            decoration: const InputDecoration(
-                              labelText: 'Vendor (optional)',
-                              border: OutlineInputBorder(),
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          DropdownButtonFormField<String>(
-                            value: _selectedCategory,
-                            hint: const Text('Select Category (optional)'),
-                            decoration: const InputDecoration(
-                              border: OutlineInputBorder(),
-                            ),
-                            onChanged: (val) =>
-                                setState(() => _selectedCategory = val),
-                            items: _categories
-                                .map(
-                                  (cat) => DropdownMenuItem(
-                                    value: cat,
-                                    child: Text(cat),
-                                  ),
-                                )
-                                .toList(),
-                          ),
-                          const SizedBox(height: 8),
-                          DropdownButtonFormField<String>(
-                            value: _selectedStorage,
-                            hint: const Text('Select Storage Type (optional)'),
-                            decoration: const InputDecoration(
-                              border: OutlineInputBorder(),
-                            ),
-                            onChanged: (val) =>
-                                setState(() => _selectedStorage = val),
-                            items: _storageTypes
-                                .map(
-                                  (s) => DropdownMenuItem(
-                                    value: s,
-                                    child: Text(s),
-                                  ),
-                                )
-                                .toList(),
-                          ),
-                          const SizedBox(height: 12),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              ElevatedButton(
-                                onPressed: _saving
-                                    ? null
-                                    : _addOrUpdateIngredient,
-                                child: Text(
-                                  _editingId == null
-                                      ? (_saving ? 'Saving…' : 'Add Ingredient')
-                                      : (_saving
-                                            ? 'Saving…'
-                                            : 'Update Ingredient'),
-                                ),
-                              ),
-                              if (_editingId != null)
-                                TextButton(
-                                  onPressed: _saving ? null : _clearForm,
-                                  child: const Text('Cancel Edit'),
-                                ),
-                            ],
-                          ),
-                        ],
+                          onChanged: (val) {
+                            _filterVendor = val;
+                            _fetchIngredients();
+                          },
+                        ),
                       ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: DropdownButtonFormField<String>(
+                          value: _filterStorage,
+                          hint: const Text('Storage'),
+                          onChanged: (val) {
+                            _filterStorage = val;
+                            _fetchIngredients();
+                          },
+                          items: _storageTypes
+                              .map(
+                                (s) =>
+                                    DropdownMenuItem(value: s, child: Text(s)),
+                              )
+                              .toList(),
+                        ),
+                      ),
+                    ],
+                  ),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: TextButton(
+                      onPressed: () {
+                        setState(() {
+                          _filterName = null;
+                          _filterCategory = null;
+                          _filterVendor = null;
+                          _filterStorage = null;
+                        });
+                        _fetchIngredients();
+                      },
+                      child: const Text('Clear Filters'),
                     ),
-                    const SizedBox(height: 24),
-
-                    const Text(
-                      'Ingredient List',
-                      style: TextStyle(fontWeight: FontWeight.bold),
-                    ),
-                  ],
-                ),
+                  ),
+                ],
               ),
             ),
+            const SizedBox(height: 16),
 
-            // ---------- List (single scrollable with slivers) ----------
-            if (_loading)
-              const SliverToBoxAdapter(
-                child: Padding(
-                  padding: EdgeInsets.all(16),
-                  child: Center(child: CircularProgressIndicator()),
-                ),
-              )
-            else if (_ingredients.isEmpty)
-              const SliverToBoxAdapter(
-                child: Padding(
-                  padding: EdgeInsets.all(16),
-                  child: Text('No ingredients found.'),
-                ),
-              )
-            else
-              SliverList(
-                delegate: SliverChildBuilderDelegate((context, index) {
-                  final item = _ingredients[index];
-                  return Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
-                    child: Card(
-                      child: ListTile(
-                        title: Text(item['ingredient_name'] ?? ''),
-                        subtitle: Text(
-                          'Unit: ${item['unit'] ?? '-'}  •  '
-                          'Cost: ${item['cost_per_unit'] ?? '-'}  •  '
-                          'Vendor: ${item['vendor_id'] ?? '-'}  •  '
-                          'Category: ${item['category'] ?? '-'}  •  '
-                          'Storage: ${item['storage_type'] ?? '-'}',
-                        ),
-                        trailing: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            IconButton(
-                              icon: const Icon(Icons.edit, color: Colors.blue),
-                              onPressed: () => _editIngredient(item),
-                              tooltip: 'Edit',
-                            ),
-                            IconButton(
-                              icon: const Icon(Icons.delete, color: Colors.red),
-                              onPressed: () =>
-                                  _deleteIngredient(item['id'].toString()),
-                              tooltip: 'Delete',
-                            ),
-                          ],
+            // --------- ADD / UPDATE FORM ----------
+            Form(
+              key: _formKey,
+              child: Column(
+                children: [
+                  TextFormField(
+                    controller: _ingredientNameController,
+                    decoration: const InputDecoration(
+                      labelText: 'Ingredient Name',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  DropdownButtonFormField<String>(
+                    value: _selectedUnit,
+                    hint: const Text('Select Unit'),
+                    onChanged: (val) => setState(() => _selectedUnit = val),
+                    items: _units
+                        .map((u) => DropdownMenuItem(value: u, child: Text(u)))
+                        .toList(),
+                  ),
+                  const SizedBox(height: 8),
+                  TextFormField(
+                    controller: _costController,
+                    decoration: const InputDecoration(
+                      labelText: 'Cost per Unit',
+                    ),
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextFormField(
+                    controller: _vendorController,
+                    decoration: const InputDecoration(labelText: 'Vendor'),
+                  ),
+                  const SizedBox(height: 8),
+                  DropdownButtonFormField<String>(
+                    value: _selectedCategory,
+                    hint: const Text('Category'),
+                    onChanged: (val) => setState(() => _selectedCategory = val),
+                    items: _categories
+                        .map((c) => DropdownMenuItem(value: c, child: Text(c)))
+                        .toList(),
+                  ),
+                  const SizedBox(height: 8),
+                  DropdownButtonFormField<String>(
+                    value: _selectedStorage,
+                    hint: const Text('Storage Type'),
+                    onChanged: (val) => setState(() => _selectedStorage = val),
+                    items: _storageTypes
+                        .map((s) => DropdownMenuItem(value: s, child: Text(s)))
+                        .toList(),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      ElevatedButton(
+                        onPressed: _addOrUpdateIngredient,
+                        child: Text(
+                          _editingId == null ? 'Add Ingredient' : 'Update',
                         ),
                       ),
-                    ),
-                  );
-                }, childCount: _ingredients.length),
+                      if (_editingId != null)
+                        TextButton(
+                          onPressed: _clearForm,
+                          child: const Text('Cancel Edit'),
+                        ),
+                    ],
+                  ),
+                ],
               ),
+            ),
+            const SizedBox(height: 16),
 
-            const SliverToBoxAdapter(child: SizedBox(height: 24)),
+            // --------- LIST ----------
+            const Text(
+              'Ingredient List',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+            Expanded(
+              child: _ingredients.isEmpty
+                  ? const Center(child: Text('No ingredients found.'))
+                  : ListView.builder(
+                      itemCount: _ingredients.length,
+                      itemBuilder: (context, index) {
+                        final item = _ingredients[index];
+                        return Card(
+                          child: ListTile(
+                            title: Text(item['ingredient_name'] ?? '-'),
+                            subtitle: Text(
+                              'Unit: ${item['unit'] ?? '-'}'
+                              ' • Cost: ${item['cost_per_unit'] ?? '-'}'
+                              ' • Vendor: ${item['vendor_id'] ?? '-'}'
+                              ' • Category: ${item['category'] ?? '-'}'
+                              ' • Storage: ${item['storage_type'] ?? '-'}',
+                            ),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                IconButton(
+                                  icon: const Icon(
+                                    Icons.edit,
+                                    color: Colors.blue,
+                                  ),
+                                  onPressed: () => _editIngredient(item),
+                                ),
+                                IconButton(
+                                  icon: const Icon(
+                                    Icons.delete,
+                                    color: Colors.red,
+                                  ),
+                                  onPressed: () =>
+                                      _deleteIngredient(item['id']),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+            ),
           ],
         ),
       ),

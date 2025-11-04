@@ -1,9 +1,9 @@
 // ================================
 // 📄 add_dish.dart
 // Recipe Builder (Supabase): assign ingredients to a dish
-// - NEW: optional initialDishId to preselect when navigated from Dishes page
-// - NEW: quick search pickers for Dish and Ingredient (bottom sheet)
-// - Toned-down validation (no red boxes until you press Save)
+// - Search pickers for Dish & Ingredient (bottom sheet)
+// - Optional initialDishId so Dishes page can preselect a dish
+// - No red validation borders until you press Save
 // ================================
 
 import 'package:flutter/material.dart';
@@ -13,7 +13,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 class AddDishIngredientPage extends StatefulWidget {
   const AddDishIngredientPage({Key? key, this.initialDishId}) : super(key: key);
 
-  /// If provided, page will open with this dish selected.
+  /// If provided, we start with this dish selected.
   final String? initialDishId;
 
   @override
@@ -38,7 +38,7 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
   String? _selectedDishId;
 
   // UI state
-  bool _useExistingDish = true; // toggle existing vs new dish
+  bool _useExistingDish = true;
   bool _loadingLookups = true;
   bool _saving = false;
 
@@ -56,7 +56,7 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
     super.dispose();
   }
 
-  // ---------------- Lookups ----------------
+  // ---------- Lookups ----------
 
   Future<void> _loadLookups() async {
     setState(() => _loadingLookups = true);
@@ -74,8 +74,6 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
       setState(() {
         _ingredients = List<Map<String, dynamic>>.from(ingredientsResp);
         _dishes = List<Map<String, dynamic>>.from(dishesResp);
-
-        // If navigated with a dish id, preselect it.
         if (widget.initialDishId != null) {
           _useExistingDish = true;
           _selectedDishId = widget.initialDishId;
@@ -85,7 +83,7 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
       if (mounted) {
         ScaffoldMessenger.of(
           context,
-        ).showSnackBar(SnackBar(content: Text('Failed to load lookups: $e')));
+        ).showSnackBar(SnackBar(content: Text('Failed to load lists: $e')));
       }
     } finally {
       if (mounted) setState(() => _loadingLookups = false);
@@ -97,45 +95,42 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
       final dishesResp = await _client
           .from('dishes_new')
           .select('id, name, total_servings')
-          .order('name');
+          .order('name', ascending: true);
       setState(() {
         _dishes = List<Map<String, dynamic>>.from(dishesResp);
         _selectedDishId = dishId;
         _useExistingDish = true;
       });
-    } catch (_) {
-      // ignore
-    }
+    } catch (_) {}
   }
 
-  // ---------------- Quick search pickers ----------------
+  // ---------- Search picker (bottom sheet) ----------
 
   Future<String?> _openSearchPicker({
     required String title,
     required List<Map<String, dynamic>> source,
     required String labelField,
     required String valueField,
-  }) async {
+  }) {
     return showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
       builder: (ctx) {
-        final ctrl = TextEditingController();
+        final searchCtrl = TextEditingController();
         List<Map<String, dynamic>> filtered = List.of(source);
-        return StatefulBuilder(
-          builder: (ctx, setSt) {
-            void apply(String q) {
-              final qq = q.trim().toLowerCase();
-              setSt(() {
-                filtered = source.where((m) {
-                  final s = (m[labelField] ?? '').toString().toLowerCase();
-                  return s.contains(qq);
-                }).toList();
-              });
-            }
 
-            return SafeArea(
-              child: Padding(
+        void apply(String q) {
+          final qq = q.trim().toLowerCase();
+          filtered = source.where((m) {
+            final s = (m[labelField] ?? '').toString().toLowerCase();
+            return s.contains(qq);
+          }).toList();
+        }
+
+        return SafeArea(
+          child: StatefulBuilder(
+            builder: (ctx, setSt) {
+              return Padding(
                 padding: EdgeInsets.only(
                   left: 16,
                   right: 16,
@@ -148,14 +143,14 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
                     Text(title, style: Theme.of(ctx).textTheme.titleMedium),
                     const SizedBox(height: 8),
                     TextField(
-                      controller: ctrl,
+                      controller: searchCtrl,
                       autofocus: true,
                       decoration: const InputDecoration(
                         hintText: 'Type to search…',
                         prefixIcon: Icon(Icons.search),
                         border: OutlineInputBorder(),
                       ),
-                      onChanged: apply,
+                      onChanged: (v) => setSt(() => apply(v)),
                     ),
                     const SizedBox(height: 12),
                     Flexible(
@@ -182,15 +177,15 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
                     ),
                   ],
                 ),
-              ),
-            );
-          },
+              );
+            },
+          ),
         );
       },
     );
   }
 
-  // ---------------- Validators ----------------
+  // ---------- Validators ----------
 
   String? _validateDishName(String? v) {
     if (_useExistingDish) return null;
@@ -218,22 +213,19 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
     return null;
   }
 
-  // ---------------- Save/Add logic ----------------
+  // ---------- Save / Upsert ----------
 
   Future<void> _addOrUpdateDishIngredient() async {
     if (_saving) return;
     FocusScope.of(context).unfocus();
 
-    // Validate visible inputs
-    final ok = _formKey.currentState?.validate() ?? false;
-    if (!ok) {
+    if (!(_formKey.currentState?.validate() ?? false)) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Please fix the highlighted fields')),
       );
       return;
     }
 
-    // Ingredient & quantity are always required
     final ingredientId = _selectedIngredientId;
     if (ingredientId == null) {
       ScaffoldMessenger.of(
@@ -247,7 +239,7 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
 
     setState(() => _saving = true);
     try {
-      // 1) Resolve dish id
+      // Resolve dish id
       String dishId;
       if (_useExistingDish) {
         final d = _selectedDishId;
@@ -278,7 +270,7 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
         }
       }
 
-      // 2) Upsert ingredient into dishes_recipe
+      // Upsert ingredient row
       final existingIngredient = await _client
           .from('dishes_recipe')
           .select('dish_id, ingredient_id')
@@ -309,7 +301,6 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
         }
       }
 
-      // 3) Quick cleanup: keep the dish, clear ingredient & qty only
       setState(() => _selectedIngredientId = null);
       _quantityController.clear();
     } catch (e) {
@@ -323,7 +314,7 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
     }
   }
 
-  // ---------------- UI ----------------
+  // ---------- UI ----------
 
   @override
   Widget build(BuildContext context) {
@@ -335,11 +326,10 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
               padding: const EdgeInsets.all(16.0),
               child: Form(
                 key: _formKey,
-                // Don’t show red boxes until user presses Save
                 autovalidateMode: AutovalidateMode.disabled,
                 child: ListView(
                   children: [
-                    // Toggle: use existing vs create new
+                    // Mode toggle
                     Wrap(
                       spacing: 8,
                       runSpacing: 8,
@@ -347,13 +337,13 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
                         ChoiceChip(
                           label: const Text('Use existing dish'),
                           selected: _useExistingDish,
-                          onSelected: (v) =>
+                          onSelected: (_) =>
                               setState(() => _useExistingDish = true),
                         ),
                         ChoiceChip(
                           label: const Text('Create new dish'),
                           selected: !_useExistingDish,
-                          onSelected: (v) =>
+                          onSelected: (_) =>
                               setState(() => _useExistingDish = false),
                         ),
                       ],
@@ -372,22 +362,22 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
                               ),
                               items: _dishes
                                   .map(
-                                    (dish) => DropdownMenuItem<String>(
-                                      value: dish['id'] as String,
+                                    (d) => DropdownMenuItem<String>(
+                                      value: d['id'] as String,
                                       child: Text(
-                                        '${dish['name']}'
-                                        '${dish['total_servings'] != null ? ' (${dish['total_servings']} servings)' : ''}',
+                                        '${d['name']}'
+                                        '${d['total_servings'] != null ? ' (${d['total_servings']} servings)' : ''}',
                                       ),
                                     ),
                                   )
                                   .toList(),
-                              onChanged: (value) =>
-                                  setState(() => _selectedDishId = value),
+                              onChanged: (v) =>
+                                  setState(() => _selectedDishId = v),
                             ),
                           ),
                           const SizedBox(width: 8),
                           IconButton(
-                            tooltip: 'Search',
+                            tooltip: 'Search dishes',
                             icon: const Icon(Icons.search),
                             onPressed: () async {
                               final picked = await _openSearchPicker(
@@ -440,22 +430,22 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
                             ),
                             items: _ingredients
                                 .map(
-                                  (ingredient) => DropdownMenuItem<String>(
-                                    value: ingredient['id'] as String,
+                                  (ing) => DropdownMenuItem<String>(
+                                    value: ing['id'] as String,
                                     child: Text(
-                                      ingredient['ingredient_name'] as String,
+                                      ing['ingredient_name'] as String,
                                     ),
                                   ),
                                 )
                                 .toList(),
-                            onChanged: (value) =>
-                                setState(() => _selectedIngredientId = value),
+                            onChanged: (v) =>
+                                setState(() => _selectedIngredientId = v),
                             validator: _validateIngredient,
                           ),
                         ),
                         const SizedBox(width: 8),
                         IconButton(
-                          tooltip: 'Search',
+                          tooltip: 'Search ingredients',
                           icon: const Icon(Icons.search),
                           onPressed: () async {
                             final picked = await _openSearchPicker(
@@ -478,8 +468,8 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
                       controller: _quantityController,
                       decoration: const InputDecoration(
                         labelText: 'Quantity required',
-                        border: OutlineInputBorder(),
                         helperText: 'Use . or , for decimals',
+                        border: OutlineInputBorder(),
                       ),
                       keyboardType: const TextInputType.numberWithOptions(
                         decimal: true,
