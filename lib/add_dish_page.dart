@@ -3,7 +3,9 @@ import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 class AddDishPage extends StatefulWidget {
-  const AddDishPage({Key? key}) : super(key: key);
+  const AddDishPage({Key? key, this.dishId}) : super(key: key);
+  final String? dishId; // null => create, non-null => edit
+
   @override
   State<AddDishPage> createState() => _AddDishPageState();
 }
@@ -12,34 +14,116 @@ class _AddDishPageState extends State<AddDishPage> {
   final _formKey = GlobalKey<FormState>();
   final _nameCtrl = TextEditingController();
   final _servingsCtrl = TextEditingController(text: '1');
-  final _cuisineCtrl = TextEditingController(); // comma-separated tags
+
+  final _newCuisineCtrl = TextEditingController();
+
   final _client = Supabase.instance.client;
 
   bool _saving = false;
   String? _nameErr;
 
-  static const List<String> _mealOptions = [
-    'breakfast',
-    'lunch',
-    'dinner',
-    'snack',
+  // Multi-select state
+  static const List<String> _mealTypeOptions = [
+    'Breakfast',
+    'Lunch',
+    'Dinner',
+    'Snack',
   ];
+  // You can extend/trim this list anytime
+  static const List<String> _cuisineSuggestions = [
+    'Continental',
+    'Italian',
+    'Chinese',
+    'Thai',
+    'Mexican',
+    'Middle Eastern',
+    'Indian',
+    'Pakistani',
+    'BBQ',
+    'Vegan',
+    'Dessert',
+    'Beverage',
+  ];
+
   final Set<String> _selectedMeals = <String>{};
+  final Set<String> _selectedCuisines = <String>{};
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.dishId != null) {
+      _loadDish(widget.dishId!);
+    }
+  }
 
   @override
   void dispose() {
     _nameCtrl.dispose();
     _servingsCtrl.dispose();
-    _cuisineCtrl.dispose();
+    _newCuisineCtrl.dispose();
     super.dispose();
   }
 
-  List<String> _parseTags(String raw) => raw
-      .split(RegExp(r'[,\n]'))
-      .map((s) => s.trim())
-      .where((s) => s.isNotEmpty)
-      .toSet()
-      .toList();
+  Future<void> _loadDish(String id) async {
+    final row = await _client
+        .from('dishes_new')
+        .select('name, total_servings, meal_types, cuisine_tags')
+        .eq('id', id)
+        .single();
+
+    _nameCtrl.text = (row['name'] ?? '') as String;
+    final s = row['total_servings'];
+    _servingsCtrl.text = (s == null ? 1 : (s as num).toInt()).toString();
+
+    final meals =
+        (row['meal_types'] as List?)?.cast<String>() ?? const <String>[];
+    final cuisines =
+        (row['cuisine_tags'] as List?)?.cast<String>() ?? const <String>[];
+
+    setState(() {
+      _selectedMeals
+        ..clear()
+        ..addAll(meals);
+      _selectedCuisines
+        ..clear()
+        ..addAll(cuisines);
+    });
+  }
+
+  void _toggleMeal(String label) {
+    setState(() {
+      if (_selectedMeals.contains(label)) {
+        _selectedMeals.remove(label);
+      } else {
+        _selectedMeals.add(label);
+      }
+    });
+  }
+
+  void _toggleCuisine(String label) {
+    setState(() {
+      if (_selectedCuisines.contains(label)) {
+        _selectedCuisines.remove(label);
+      } else {
+        _selectedCuisines.add(label);
+      }
+    });
+  }
+
+  void _addCuisineFromText() {
+    final t = _newCuisineCtrl.text.trim();
+    if (t.isEmpty) return;
+    setState(() {
+      _selectedCuisines.add(t);
+      _newCuisineCtrl.clear();
+    });
+  }
+
+  void _bumpServings(int delta) {
+    final cur = int.tryParse(_servingsCtrl.text.trim()) ?? 1;
+    final next = (cur + delta).clamp(1, 9999);
+    setState(() => _servingsCtrl.text = next.toString());
+  }
 
   Future<void> _checkDuplicateName() async {
     final name = _nameCtrl.text.trim();
@@ -51,17 +135,17 @@ class _AddDishPageState extends State<AddDishPage> {
         .from('dishes_new')
         .select('id')
         .eq('name', name);
-    setState(
-      () => _nameErr = (existing is List && existing.isNotEmpty)
-          ? 'A dish with this name already exists'
-          : null,
-    );
-  }
-
-  void _bumpServings(int delta) {
-    final cur = int.tryParse(_servingsCtrl.text.trim()) ?? 1;
-    final next = (cur + delta).clamp(1, 9999);
-    setState(() => _servingsCtrl.text = next.toString());
+    if (existing is List && existing.isNotEmpty) {
+      // If editing, allow same row
+      if (widget.dishId != null &&
+          existing.any((e) => e['id'] == widget.dishId)) {
+        setState(() => _nameErr = null);
+      } else {
+        setState(() => _nameErr = 'A dish with this name already exists');
+      }
+    } else {
+      setState(() => _nameErr = null);
+    }
   }
 
   Future<void> _save() async {
@@ -75,41 +159,57 @@ class _AddDishPageState extends State<AddDishPage> {
 
     final name = _nameCtrl.text.trim();
     final servings = int.parse(_servingsCtrl.text.trim());
-    final mealTypes = _selectedMeals.map((s) => s.toLowerCase()).toList();
-    final cuisineTags = _parseTags(_cuisineCtrl.text);
 
     setState(() => _saving = true);
     try {
-      final dup = await _client
-          .from('dishes_new')
-          .select('id')
-          .eq('name', name);
-      if (dup is List && dup.isNotEmpty) {
-        setState(() => _nameErr = 'A dish with this name already exists');
-        return;
+      if (widget.dishId == null) {
+        // Create
+        final dup = await _client
+            .from('dishes_new')
+            .select('id')
+            .eq('name', name);
+        if (dup is List && dup.isNotEmpty) {
+          setState(() => _nameErr = 'A dish with this name already exists');
+          return;
+        }
+        final inserted = await _client
+            .from('dishes_new')
+            .insert({
+              'name': name,
+              'total_servings': servings,
+              'meal_types': _selectedMeals.toList(),
+              'cuisine_tags': _selectedCuisines.toList(),
+            })
+            .select('id')
+            .single();
+        final dishId = inserted['id'] as String;
+        if (!mounted) return;
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Created "$name"')));
+        Navigator.pop(context, dishId);
+      } else {
+        // Update
+        await _client
+            .from('dishes_new')
+            .update({
+              'name': name,
+              'total_servings': servings,
+              'meal_types': _selectedMeals.toList(),
+              'cuisine_tags': _selectedCuisines.toList(),
+            })
+            .eq('id', widget.dishId!);
+        if (!mounted) return;
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Updated "$name"')));
+        Navigator.pop(context, widget.dishId!);
       }
-      final inserted = await _client
-          .from('dishes_new')
-          .insert({
-            'name': name,
-            'total_servings': servings,
-            'meal_types': mealTypes,
-            'cuisine_tags': cuisineTags,
-          })
-          .select('id')
-          .single();
-
-      final dishId = inserted['id'] as String;
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Created "$name" ($servings servings)')),
-      );
-      Navigator.pop(context, dishId);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(
           context,
-        ).showSnackBar(SnackBar(content: Text('Failed to create dish: $e')));
+        ).showSnackBar(SnackBar(content: Text('Failed: $e')));
       }
     } finally {
       if (mounted) setState(() => _saving = false);
@@ -118,14 +218,17 @@ class _AddDishPageState extends State<AddDishPage> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
     return Scaffold(
-      appBar: AppBar(title: const Text('Add Dish')),
+      appBar: AppBar(
+        title: Text(widget.dishId == null ? 'Add Dish' : 'Edit Dish'),
+      ),
       body: Padding(
         padding: const EdgeInsets.all(16),
         child: Form(
           key: _formKey,
           autovalidateMode: AutovalidateMode.onUserInteraction,
-          child: Column(
+          child: ListView(
             children: [
               TextFormField(
                 controller: _nameCtrl,
@@ -183,47 +286,66 @@ class _AddDishPageState extends State<AddDishPage> {
                   ),
                 ],
               ),
-              const SizedBox(height: 12),
 
-              Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  'Meal type(s)',
-                  style: Theme.of(context).textTheme.titleSmall,
-                ),
-              ),
-              const SizedBox(height: 6),
+              const SizedBox(height: 16),
+              Text('Meal types', style: theme.textTheme.titleMedium),
+              const SizedBox(height: 8),
               Wrap(
                 spacing: 8,
-                runSpacing: -8,
-                children: _mealOptions.map((t) {
-                  final sel = _selectedMeals.contains(t);
+                runSpacing: 8,
+                children: _mealTypeOptions.map((m) {
+                  final sel = _selectedMeals.contains(m);
                   return FilterChip(
+                    label: Text(m),
                     selected: sel,
-                    label: Text(t[0].toUpperCase() + t.substring(1)),
-                    onSelected: (v) {
-                      setState(() {
-                        if (v)
-                          _selectedMeals.add(t);
-                        else
-                          _selectedMeals.remove(t);
-                      });
-                    },
+                    onSelected: (_) => _toggleMeal(m),
                   );
                 }).toList(),
               ),
-              const SizedBox(height: 12),
 
-              TextFormField(
-                controller: _cuisineCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Cuisine tags (comma separated)',
-                  hintText: 'e.g. continental, pakistani, fast food',
-                  border: OutlineInputBorder(),
+              const SizedBox(height: 16),
+              Text('Cuisine tags', style: theme.textTheme.titleMedium),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  ..._cuisineSuggestions.map((c) {
+                    final sel = _selectedCuisines.contains(c);
+                    return FilterChip(
+                      label: Text(c),
+                      selected: sel,
+                      onSelected: (_) => _toggleCuisine(c),
+                    );
+                  }),
+                  if (_selectedCuisines.isNotEmpty) const SizedBox(width: 4),
+                  ..._selectedCuisines
+                      .where((c) => !_cuisineSuggestions.contains(c))
+                      .map(
+                        (c) => InputChip(
+                          label: Text(c),
+                          onDeleted: () {
+                            setState(() => _selectedCuisines.remove(c));
+                          },
+                        ),
+                      ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _newCuisineCtrl,
+                decoration: InputDecoration(
+                  hintText: 'Add a custom cuisine (press +)',
+                  suffixIcon: IconButton(
+                    icon: const Icon(Icons.add),
+                    onPressed: _addCuisineFromText,
+                  ),
+                  border: const OutlineInputBorder(),
                 ),
+                onSubmitted: (_) => _addCuisineFromText(),
               ),
 
-              const Spacer(),
+              const SizedBox(height: 24),
               SizedBox(
                 width: double.infinity,
                 height: 48,
@@ -236,7 +358,11 @@ class _AddDishPageState extends State<AddDishPage> {
                           child: CircularProgressIndicator(strokeWidth: 2),
                         )
                       : const Icon(Icons.check),
-                  label: Text(_saving ? 'Saving…' : 'Create Dish'),
+                  label: Text(
+                    _saving
+                        ? 'Saving…'
+                        : (widget.dishId == null ? 'Create Dish' : 'Save'),
+                  ),
                 ),
               ),
             ],
