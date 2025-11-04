@@ -2,6 +2,9 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+// Navigate to the Recipe Builder (supabase version living in add_dish.dart)
+import 'add_dish.dart' show AddDishIngredientPage;
+
 class AddDishSelectionPage extends StatefulWidget {
   const AddDishSelectionPage({Key? key}) : super(key: key);
 
@@ -123,8 +126,7 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
 
     // Match on dish name or any ingredient name.
     final res = _all.where((d) {
-      final inName = d.name.toLowerCase().contains(q);
-      if (inName) return true;
+      if (d.name.toLowerCase().contains(q)) return true;
       for (final line in d.lines) {
         if (line.ingredientName.toLowerCase().contains(q)) return true;
       }
@@ -179,75 +181,74 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
   }
 
   Widget _buildDishCard(_DishVm dish) {
-    return Card(
-      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              dish.name,
-              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 4),
-            Text('Total Servings: ${dish.servings}'),
-            const SizedBox(height: 8),
-            if (dish.lines.isEmpty)
-              const Text(
-                'No ingredients assigned yet.',
-                style: TextStyle(
-                  fontStyle: FontStyle.italic,
-                  color: Colors.grey,
+    return InkWell(
+      onTap: () => _openRecipeBuilder(dish),
+      child: Card(
+        margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                dish.name,
+                style: const TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
                 ),
-              )
-            else
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: dish.lines.take(5).map((l) {
-                  final qty = (l.qty == null) ? '' : ' : ${l.qty}';
-                  return Text('${l.ingredientName}$qty');
-                }).toList(),
               ),
-          ],
+              const SizedBox(height: 4),
+              Text('Total Servings: ${dish.servings}'),
+              const SizedBox(height: 8),
+              if (dish.lines.isEmpty)
+                const Text(
+                  'No ingredients assigned yet.',
+                  style: TextStyle(
+                    fontStyle: FontStyle.italic,
+                    color: Colors.grey,
+                  ),
+                )
+              else
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: dish.lines.take(5).map((l) {
+                    final qty = (l.qty == null) ? '' : ' : ${l.qty}';
+                    return Text('${l.ingredientName}$qty');
+                  }).toList(),
+                ),
+            ],
+          ),
         ),
       ),
     );
   }
 
-  Future<void> _onAddDish() async {
-    // Navigate to your AddDishPage and refresh on return
-    final id = await Navigator.of(context).push<String>(
+  Future<void> _openRecipeBuilder(_DishVm dish) async {
+    await Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) {
-          // If your add page lives in another file, import it and return that widget here.
-          // For now we navigate to a route you already wired (adjust as needed).
-          return const _AddDishPlaceholder();
-        },
+        builder: (_) => AddDishIngredientPage(initialDishId: dish.id),
       ),
     );
-    if (id != null) {
-      // Newly created — reload list so it appears immediately
-      await _load();
-      // Optionally put the cursor in search to find it fast
-      // _searchCtrl.text = '';
-    }
+  }
+
+  Future<void> _onAddDish() async {
+    // If you have a proper AddDishPage, navigate there.
+    // After returning, reload list so the new dish appears.
+    final created = await Navigator.of(context).push<String>(
+      MaterialPageRoute(builder: (_) => const _AddDishPlaceholder()),
+    );
+    if (created != null) await _load();
   }
 }
 
-/* 
-  Temporary placeholder so this file compiles stand‑alone if your AddDishPage
-  is in another file. Replace _AddDishPlaceholder with your real AddDishPage.
-*/
+/* placeholder only – replace with your real AddDishPage if you want */
 class _AddDishPlaceholder extends StatelessWidget {
   const _AddDishPlaceholder({Key? key}) : super(key: key);
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('Add Dish')),
-      body: const Center(
-        child: Text('Navigate to your real AddDishPage here.'),
-      ),
+      body: const Center(child: Text('Hook up your real AddDishPage here.')),
     );
   }
 }
