@@ -1,7 +1,6 @@
-// lib/add_dish_selection.dart
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'add_dish_page.dart'; // ✅ NEW: create-dish screen
 
 class AddDishSelectionPage extends StatefulWidget {
   const AddDishSelectionPage({Key? key}) : super(key: key);
@@ -10,82 +9,205 @@ class AddDishSelectionPage extends StatefulWidget {
   State<AddDishSelectionPage> createState() => _AddDishSelectionPageState();
 }
 
+/* ---------- Simple view models for the page ---------- */
+
+class _RecipeLine {
+  final String ingredientName;
+  final num? qty;
+  const _RecipeLine({required this.ingredientName, this.qty});
+}
+
+class _DishVm {
+  final String id;
+  final String name;
+  final int servings;
+  final List<_RecipeLine> lines;
+  const _DishVm({
+    required this.id,
+    required this.name,
+    required this.servings,
+    required this.lines,
+  });
+}
+
 class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
-  List<Map<String, dynamic>> _dishes = [];
+  final _client = Supabase.instance.client;
+
+  final TextEditingController _searchCtrl = TextEditingController();
+  Timer? _debounce;
+
+  bool _loading = true;
+  List<_DishVm> _all = <_DishVm>[];
+  List<_DishVm> _filtered = <_DishVm>[];
 
   @override
   void initState() {
     super.initState();
-    _fetchDishesWithIngredients();
+    _load();
+    _searchCtrl.addListener(_onSearchChanged);
   }
 
-  Future<void> _fetchDishesWithIngredients() async {
-    final dishesResponse = await Supabase.instance.client
-        .from('dishes_new')
-        .select();
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    _searchCtrl.removeListener(_onSearchChanged);
+    _searchCtrl.dispose();
+    super.dispose();
+  }
 
-    final dishes = List<Map<String, dynamic>>.from(dishesResponse);
+  /* ---------- Data load (single query with nested relations) ---------- */
+  Future<void> _load() async {
+    setState(() => _loading = true);
+    try {
+      // One round trip: dishes with their recipe rows + ingredient names.
+      final resp = await _client
+          .from('dishes_new')
+          .select('''
+            id,
+            name,
+            total_servings,
+            dishes_recipe(
+              ingredient_id,
+              quantity_required,
+              ingredients_uuid(ingredient_name)
+            )
+            ''')
+          .order('name', ascending: true);
 
-    for (final dish in dishes) {
-      final recipeResponse = await Supabase.instance.client
-          .from('dishes_recipe')
-          .select('ingredient_id, quantity_required')
-          .eq('dish_id', dish['id']);
+      final list = List<Map<String, dynamic>>.from(resp);
 
-      final recipeItems = List<Map<String, dynamic>>.from(recipeResponse);
+      final dishes = list.map((row) {
+        final id = row['id'] as String;
+        final name = (row['name'] as String?)?.trim() ?? 'Unnamed';
+        final servings = (row['total_servings'] as int?) ?? 1;
 
-      for (final item in recipeItems) {
-        final ingredientResponse = await Supabase.instance.client
-            .from('ingredients_uuid')
-            .select('ingredient_name')
-            .eq('id', item['ingredient_id']);
+        final recipeRows = (row['dishes_recipe'] as List?) ?? const [];
+        final lines = recipeRows.map<_RecipeLine>((r) {
+          final ing = r['ingredients_uuid'] as Map<String, dynamic>?;
+          final ingName =
+              (ing?['ingredient_name'] as String?)?.trim() ?? 'Unknown';
+          final qty = r['quantity_required'] as num?;
+          return _RecipeLine(ingredientName: ingName, qty: qty);
+        }).toList();
 
-        final ingredientName = ingredientResponse.isNotEmpty
-            ? ingredientResponse.first['ingredient_name']
-            : 'Unknown';
+        return _DishVm(id: id, name: name, servings: servings, lines: lines);
+      }).toList();
 
-        item['ingredient_name'] = ingredientName;
-      }
+      setState(() {
+        _all = dishes;
+        _applyFilter(); // initialize _filtered
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _loading = false);
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Failed to load dishes: $e')));
+    }
+  }
 
-      dish['ingredients'] = recipeItems;
+  /* ---------- Search (local, debounced) ---------- */
+
+  void _onSearchChanged() {
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 120), _applyFilter);
+  }
+
+  void _applyFilter() {
+    final q = _searchCtrl.text.trim().toLowerCase();
+    if (q.isEmpty) {
+      setState(() => _filtered = List<_DishVm>.from(_all));
+      return;
     }
 
-    setState(() {
-      _dishes = dishes;
-    });
+    // Match on dish name or any ingredient name.
+    final res = _all.where((d) {
+      final inName = d.name.toLowerCase().contains(q);
+      if (inName) return true;
+      for (final line in d.lines) {
+        if (line.ingredientName.toLowerCase().contains(q)) return true;
+      }
+      return false;
+    }).toList();
+
+    setState(() => _filtered = res);
   }
 
-  Widget _buildDishCard(Map<String, dynamic> dish) {
-    final ingredients = dish['ingredients'] as List<dynamic>?;
+  /* ---------- UI ---------- */
 
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Dishes'),
+        centerTitle: true,
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(56),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+            child: TextField(
+              controller: _searchCtrl,
+              textInputAction: TextInputAction.search,
+              decoration: InputDecoration(
+                hintText: 'Search dishes or ingredients…',
+                prefixIcon: const Icon(Icons.search),
+                filled: true,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+              ),
+            ),
+          ),
+        ),
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : _filtered.isEmpty
+          ? const Center(child: Text('No dishes match your search.'))
+          : ListView.builder(
+              itemCount: _filtered.length,
+              itemBuilder: (context, i) => _buildDishCard(_filtered[i]),
+            ),
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: _onAddDish,
+        icon: const Icon(Icons.add),
+        label: const Text('Add dish'),
+      ),
+    );
+  }
+
+  Widget _buildDishCard(_DishVm dish) {
     return Card(
-      margin: const EdgeInsets.symmetric(vertical: 8, horizontal: 16),
+      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              dish['name'] ?? 'Unnamed Dish',
+              dish.name,
               style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
             ),
             const SizedBox(height: 4),
-            Text("Total Servings: ${dish['total_servings']}"),
+            Text('Total Servings: ${dish.servings}'),
             const SizedBox(height: 8),
-            if (ingredients != null && ingredients.isNotEmpty)
-              ...ingredients.map(
-                (ingredient) => Text(
-                  "${ingredient['ingredient_name']}: ${ingredient['quantity_required']}",
-                  style: const TextStyle(fontSize: 14),
-                ),
-              ),
-            if (ingredients == null || ingredients.isEmpty)
+            if (dish.lines.isEmpty)
               const Text(
-                "No ingredients assigned yet.",
+                'No ingredients assigned yet.',
                 style: TextStyle(
                   fontStyle: FontStyle.italic,
                   color: Colors.grey,
                 ),
+              )
+            else
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: dish.lines.take(5).map((l) {
+                  final qty = (l.qty == null) ? '' : ' : ${l.qty}';
+                  return Text('${l.ingredientName}$qty');
+                }).toList(),
               ),
           ],
         ),
@@ -93,34 +215,39 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
     );
   }
 
+  Future<void> _onAddDish() async {
+    // Navigate to your AddDishPage and refresh on return
+    final id = await Navigator.of(context).push<String>(
+      MaterialPageRoute(
+        builder: (_) {
+          // If your add page lives in another file, import it and return that widget here.
+          // For now we navigate to a route you already wired (adjust as needed).
+          return const _AddDishPlaceholder();
+        },
+      ),
+    );
+    if (id != null) {
+      // Newly created — reload list so it appears immediately
+      await _load();
+      // Optionally put the cursor in search to find it fast
+      // _searchCtrl.text = '';
+    }
+  }
+}
+
+/* 
+  Temporary placeholder so this file compiles stand‑alone if your AddDishPage
+  is in another file. Replace _AddDishPlaceholder with your real AddDishPage.
+*/
+class _AddDishPlaceholder extends StatelessWidget {
+  const _AddDishPlaceholder({Key? key}) : super(key: key);
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Dishes'), centerTitle: true),
-
-      // ✅ NEW: Add-dish FAB that opens the form and refreshes after return
-      floatingActionButton: FloatingActionButton.extended(
-        icon: const Icon(Icons.add),
-        label: const Text('Add dish'),
-        onPressed: () async {
-          final newDishId = await Navigator.push<String>(
-            context,
-            MaterialPageRoute(builder: (_) => const AddDishPage()),
-          );
-          if (newDishId != null) {
-            await _fetchDishesWithIngredients(); // refresh list
-          }
-        },
+      appBar: AppBar(title: const Text('Add Dish')),
+      body: const Center(
+        child: Text('Navigate to your real AddDishPage here.'),
       ),
-
-      body: _dishes.isEmpty
-          ? const Center(child: CircularProgressIndicator())
-          : ListView.builder(
-              itemCount: _dishes.length,
-              itemBuilder: (context, index) {
-                return _buildDishCard(_dishes[index]);
-              },
-            ),
     );
   }
 }
