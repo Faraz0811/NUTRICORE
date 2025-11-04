@@ -12,12 +12,12 @@ class _AddDishPageState extends State<AddDishPage> {
   final _formKey = GlobalKey<FormState>();
   final _nameCtrl = TextEditingController();
   final _servingsCtrl = TextEditingController(text: '1');
+  final _cuisineCtrl = TextEditingController(); // comma-separated tags
   final _client = Supabase.instance.client;
 
   bool _saving = false;
   String? _nameErr;
 
-  // NEW: meal types multi-select
   static const List<String> _mealOptions = [
     'breakfast',
     'lunch',
@@ -30,8 +30,16 @@ class _AddDishPageState extends State<AddDishPage> {
   void dispose() {
     _nameCtrl.dispose();
     _servingsCtrl.dispose();
+    _cuisineCtrl.dispose();
     super.dispose();
   }
+
+  List<String> _parseTags(String raw) => raw
+      .split(RegExp(r'[,\n]'))
+      .map((s) => s.trim())
+      .where((s) => s.isNotEmpty)
+      .toSet()
+      .toList();
 
   Future<void> _checkDuplicateName() async {
     final name = _nameCtrl.text.trim();
@@ -68,6 +76,7 @@ class _AddDishPageState extends State<AddDishPage> {
     final name = _nameCtrl.text.trim();
     final servings = int.parse(_servingsCtrl.text.trim());
     final mealTypes = _selectedMeals.map((s) => s.toLowerCase()).toList();
+    final cuisineTags = _parseTags(_cuisineCtrl.text);
 
     setState(() => _saving = true);
     try {
@@ -85,6 +94,7 @@ class _AddDishPageState extends State<AddDishPage> {
             'name': name,
             'total_servings': servings,
             'meal_types': mealTypes,
+            'cuisine_tags': cuisineTags,
           })
           .select('id')
           .single();
@@ -175,7 +185,6 @@ class _AddDishPageState extends State<AddDishPage> {
               ),
               const SizedBox(height: 12),
 
-              // NEW: Meal types multi-select
               Align(
                 alignment: Alignment.centerLeft,
                 child: Text(
@@ -202,6 +211,16 @@ class _AddDishPageState extends State<AddDishPage> {
                     },
                   );
                 }).toList(),
+              ),
+              const SizedBox(height: 12),
+
+              TextFormField(
+                controller: _cuisineCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Cuisine tags (comma separated)',
+                  hintText: 'e.g. continental, pakistani, fast food',
+                  border: OutlineInputBorder(),
+                ),
               ),
 
               const Spacer(),
