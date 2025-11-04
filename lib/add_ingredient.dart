@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 class AddIngredientPage extends StatefulWidget {
@@ -10,14 +11,15 @@ class AddIngredientPage extends StatefulWidget {
 
 class _AddIngredientPageState extends State<AddIngredientPage> {
   final _formKey = GlobalKey<FormState>();
+  final _client = Supabase.instance.client;
 
-  final _ingredientNameController = TextEditingController();
-  final _costController = TextEditingController();
-  final _vendorController = TextEditingController();
+  final _nameCtrl = TextEditingController();
+  final _costCtrl = TextEditingController();
+  final _vendorCtrl = TextEditingController();
 
-  String? _selectedUnit;
-  String? _selectedStorage;
-  String? _selectedCategory;
+  String? _unit;
+  String? _storage;
+  String? _category;
 
   // Filters
   String? _filterName;
@@ -27,12 +29,15 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
 
   String? _editingId;
 
-  List<Map<String, dynamic>> _ingredients = [];
+  // Data
+  List<Map<String, dynamic>> _all = <Map<String, dynamic>>[];
+  List<Map<String, dynamic>> _filtered = <Map<String, dynamic>>[];
+  bool _loading = true;
 
-  // Units synced with Supabase (case-insensitive)
-  final List<String> _units = const ['g', 'kg', 'ml', 'ltr', 'L', 'pcs'];
-  final List<String> _storageTypes = const ['Dry', 'Fridge', 'Freezer'];
-  final List<String> _categories = const [
+  // Options
+  static const List<String> _units = ['g', 'kg', 'ml', 'ltr', 'L', 'pcs'];
+  static const List<String> _storageTypes = ['Dry', 'Fridge', 'Freezer'];
+  static const List<String> _categories = [
     'Fruits',
     'Vegetables',
     'Grains & Legumes',
@@ -48,54 +53,67 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
   @override
   void initState() {
     super.initState();
-    _fetchIngredients();
+    _loadAll();
   }
 
-  // ---------------- FETCH INGREDIENTS (works with postgrest v1) ----------------
-  Future<void> _fetchIngredients() async {
-    var query = Supabase.instance.client
-        .from('ingredients_uuid')
-        .select()
-        .order('ingredient_name', ascending: true);
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _costCtrl.dispose();
+    _vendorCtrl.dispose();
+    super.dispose();
+  }
 
-    // Use .filter() so it compiles with your current postgrest version.
-    if (_filterName?.isNotEmpty ?? false) {
-      query = query.filter(
-        'ingredient_name',
-        'ilike',
-        '%${_filterName!.trim()}%',
-      );
-    }
-    if (_filterCategory?.isNotEmpty ?? false) {
-      query = query.filter('category', 'eq', _filterCategory);
-    }
-    if (_filterVendor?.isNotEmpty ?? false) {
-      query = query.filter('vendor_id', 'ilike', '%${_filterVendor!.trim()}%');
-    }
-    if (_filterStorage?.isNotEmpty ?? false) {
-      query = query.filter('storage_type', 'eq', _filterStorage);
-    }
-
+  // -------- Load once from DB, then filter locally --------
+  Future<void> _loadAll() async {
+    setState(() => _loading = true);
     try {
-      final response = await query;
-      setState(() {
-        _ingredients = List<Map<String, dynamic>>.from(response);
-      });
+      final resp = await _client
+          .from('ingredients_uuid')
+          .select()
+          .order('ingredient_name', ascending: true);
+
+      _all = List<Map<String, dynamic>>.from(resp);
+      _applyFilters();
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(SnackBar(content: Text('Load failed: $e')));
+    } finally {
+      if (mounted) setState(() => _loading = false);
     }
   }
 
-  // ---------------- ADD OR UPDATE INGREDIENT ----------------
-  Future<void> _addOrUpdateIngredient() async {
-    final name = _ingredientNameController.text.trim();
-    final cost = double.tryParse(_costController.text.trim()) ?? 0.0;
-    final vendor = _vendorController.text.trim();
+  void _applyFilters() {
+    final nameQ = (_filterName ?? '').trim().toLowerCase();
+    final catQ = (_filterCategory ?? '').trim();
+    final venQ = (_filterVendor ?? '').trim().toLowerCase();
+    final stoQ = (_filterStorage ?? '').trim();
 
-    if (name.isEmpty || _selectedUnit == null) {
+    _filtered = _all.where((row) {
+      final name = (row['ingredient_name'] ?? '').toString().toLowerCase();
+      final cat = (row['category'] ?? '').toString();
+      final ven = (row['vendor_id'] ?? '').toString().toLowerCase();
+      final sto = (row['storage_type'] ?? '').toString();
+
+      if (nameQ.isNotEmpty && !name.contains(nameQ)) return false;
+      if (catQ.isNotEmpty && cat != catQ) return false;
+      if (venQ.isNotEmpty && !ven.contains(venQ)) return false;
+      if (stoQ.isNotEmpty && sto != stoQ) return false;
+      return true;
+    }).toList();
+
+    setState(() {}); // refresh list
+  }
+
+  // -------- Create / Update --------
+  Future<void> _save() async {
+    final name = _nameCtrl.text.trim();
+    final cost = double.tryParse(_costCtrl.text.trim());
+    final vendor = _vendorCtrl.text.trim();
+
+    if (name.isEmpty || _unit == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Please fill name and unit')),
       );
@@ -104,25 +122,31 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
 
     final data = {
       'ingredient_name': name,
-      'unit': _selectedUnit,
-      'cost_per_unit': cost == 0.0 ? null : cost,
+      'unit': _unit,
+      'cost_per_unit': cost,
       'vendor_id': vendor.isEmpty ? null : vendor,
-      'storage_type': _selectedStorage,
-      'category': _selectedCategory,
+      'storage_type': _storage,
+      'category': _category,
     };
 
     try {
       if (_editingId == null) {
-        await Supabase.instance.client.from('ingredients_uuid').insert(data);
+        await _client.from('ingredients_uuid').insert(data);
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('Added')));
       } else {
-        await Supabase.instance.client
+        await _client
             .from('ingredients_uuid')
             .update(data)
             .eq('id', _editingId!)
             .select();
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('Updated')));
       }
       _clearForm();
-      await _fetchIngredients();
+      await _loadAll();
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(
@@ -131,28 +155,56 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
     }
   }
 
-  // ---------------- CLEAR FORM ----------------
-  void _clearForm() {
-    _ingredientNameController.clear();
-    _costController.clear();
-    _vendorController.clear();
-    setState(() {
-      _selectedUnit = null;
-      _selectedStorage = null;
-      _selectedCategory = null;
-      _editingId = null;
-    });
+  // -------- Edit / Delete --------
+  void _edit(Map<String, dynamic> row) {
+    _editingId = row['id'] as String?;
+    _nameCtrl.text = (row['ingredient_name'] ?? '').toString();
+    _unit = (row['unit'] ?? '').toString().isEmpty ? null : row['unit'];
+    _costCtrl.text = row['cost_per_unit']?.toString() ?? '';
+    _vendorCtrl.text = (row['vendor_id'] ?? '').toString();
+    _storage = (row['storage_type'] ?? '').toString().isEmpty
+        ? null
+        : row['storage_type'];
+    _category = (row['category'] ?? '').toString().isEmpty
+        ? null
+        : row['category'];
+    setState(() {});
   }
 
-  // ---------------- DELETE INGREDIENT ----------------
-  Future<void> _deleteIngredient(String id) async {
-    // You already configured ON DELETE CASCADE on dishes_recipe → safe to delete.
+  void _clearForm() {
+    _editingId = null;
+    _nameCtrl.clear();
+    _unit = null;
+    _costCtrl.clear();
+    _vendorCtrl.clear();
+    _storage = null;
+    _category = null;
+    setState(() {});
+  }
+
+  Future<void> _delete(String id) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('Remove ingredient?'),
+        content: const Text('This will also remove it from any recipes.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+
     try {
-      await Supabase.instance.client
-          .from('ingredients_uuid')
-          .delete()
-          .eq('id', id);
-      await _fetchIngredients();
+      await _client.from('ingredients_uuid').delete().eq('id', id);
+      await _loadAll();
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
@@ -165,34 +217,18 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
     }
   }
 
-  // ---------------- EDIT INGREDIENT ----------------
-  void _editIngredient(Map<String, dynamic> ingredient) {
-    setState(() {
-      _editingId = ingredient['id'];
-      _ingredientNameController.text = ingredient['ingredient_name'] ?? '';
-      _selectedUnit = ingredient['unit'];
-      _costController.text = (ingredient['cost_per_unit'] != null)
-          ? ingredient['cost_per_unit'].toString()
-          : '';
-      _vendorController.text = ingredient['vendor_id'] ?? '';
-      _selectedStorage = ingredient['storage_type'];
-      _selectedCategory = ingredient['category'];
-    });
-  }
-
-  // ---------------- UI ----------------
+  // -------- UI --------
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('Ingredients')),
       body: Padding(
-        padding: const EdgeInsets.all(16.0),
+        padding: const EdgeInsets.all(16),
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // --------- FILTERS (now with Search name) ----------
+            // Filters
             Container(
-              padding: const EdgeInsets.symmetric(vertical: 8.0, horizontal: 8),
+              padding: const EdgeInsets.all(8),
               decoration: BoxDecoration(
                 color: Colors.grey.shade100,
                 borderRadius: BorderRadius.circular(8),
@@ -208,14 +244,14 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
                     children: [
                       Expanded(
                         flex: 2,
-                        child: TextFormField(
+                        child: TextField(
                           decoration: const InputDecoration(
                             labelText: 'Search name',
                             prefixIcon: Icon(Icons.search),
                           ),
-                          onChanged: (val) {
-                            _filterName = val;
-                            _fetchIngredients();
+                          onChanged: (v) {
+                            _filterName = v;
+                            _applyFilters();
                           },
                         ),
                       ),
@@ -224,27 +260,29 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
                         child: DropdownButtonFormField<String>(
                           value: _filterCategory,
                           hint: const Text('Category'),
-                          onChanged: (val) {
-                            _filterCategory = val;
-                            _fetchIngredients();
-                          },
                           items: _categories
                               .map(
-                                (c) =>
-                                    DropdownMenuItem(value: c, child: Text(c)),
+                                (c) => DropdownMenuItem<String>(
+                                  value: c,
+                                  child: Text(c),
+                                ),
                               )
                               .toList(),
+                          onChanged: (v) {
+                            _filterCategory = v;
+                            _applyFilters();
+                          },
                         ),
                       ),
                       const SizedBox(width: 8),
                       Expanded(
-                        child: TextFormField(
+                        child: TextField(
                           decoration: const InputDecoration(
                             labelText: 'Vendor contains',
                           ),
-                          onChanged: (val) {
-                            _filterVendor = val;
-                            _fetchIngredients();
+                          onChanged: (v) {
+                            _filterVendor = v;
+                            _applyFilters();
                           },
                         ),
                       ),
@@ -253,16 +291,18 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
                         child: DropdownButtonFormField<String>(
                           value: _filterStorage,
                           hint: const Text('Storage'),
-                          onChanged: (val) {
-                            _filterStorage = val;
-                            _fetchIngredients();
-                          },
                           items: _storageTypes
                               .map(
-                                (s) =>
-                                    DropdownMenuItem(value: s, child: Text(s)),
+                                (s) => DropdownMenuItem<String>(
+                                  value: s,
+                                  child: Text(s),
+                                ),
                               )
                               .toList(),
+                          onChanged: (v) {
+                            _filterStorage = v;
+                            _applyFilters();
+                          },
                         ),
                       ),
                     ],
@@ -271,13 +311,11 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
                     alignment: Alignment.centerRight,
                     child: TextButton(
                       onPressed: () {
-                        setState(() {
-                          _filterName = null;
-                          _filterCategory = null;
-                          _filterVendor = null;
-                          _filterStorage = null;
-                        });
-                        _fetchIngredients();
+                        _filterName = null;
+                        _filterCategory = null;
+                        _filterVendor = null;
+                        _filterStorage = null;
+                        _applyFilters();
                       },
                       child: const Text('Clear Filters'),
                     ),
@@ -285,67 +323,72 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
                 ],
               ),
             ),
-            const SizedBox(height: 16),
+            const SizedBox(height: 12),
 
-            // --------- ADD / UPDATE FORM ----------
+            // Form
             Form(
               key: _formKey,
               child: Column(
                 children: [
                   TextFormField(
-                    controller: _ingredientNameController,
+                    controller: _nameCtrl,
                     decoration: const InputDecoration(
                       labelText: 'Ingredient Name',
                     ),
                   ),
                   const SizedBox(height: 8),
                   DropdownButtonFormField<String>(
-                    value: _selectedUnit,
+                    value: _unit,
                     hint: const Text('Select Unit'),
-                    onChanged: (val) => setState(() => _selectedUnit = val),
                     items: _units
                         .map((u) => DropdownMenuItem(value: u, child: Text(u)))
                         .toList(),
+                    onChanged: (v) => setState(() => _unit = v),
                   ),
                   const SizedBox(height: 8),
                   TextFormField(
-                    controller: _costController,
+                    controller: _costCtrl,
                     decoration: const InputDecoration(
                       labelText: 'Cost per Unit',
                     ),
                     keyboardType: const TextInputType.numberWithOptions(
                       decimal: true,
                     ),
+                    inputFormatters: [
+                      FilteringTextInputFormatter.allow(
+                        RegExp(r'^\d*[,.]?\d{0,3}$'),
+                      ),
+                    ],
                   ),
                   const SizedBox(height: 8),
                   TextFormField(
-                    controller: _vendorController,
+                    controller: _vendorCtrl,
                     decoration: const InputDecoration(labelText: 'Vendor'),
                   ),
                   const SizedBox(height: 8),
                   DropdownButtonFormField<String>(
-                    value: _selectedCategory,
+                    value: _category,
                     hint: const Text('Category'),
-                    onChanged: (val) => setState(() => _selectedCategory = val),
                     items: _categories
                         .map((c) => DropdownMenuItem(value: c, child: Text(c)))
                         .toList(),
+                    onChanged: (v) => setState(() => _category = v),
                   ),
                   const SizedBox(height: 8),
                   DropdownButtonFormField<String>(
-                    value: _selectedStorage,
+                    value: _storage,
                     hint: const Text('Storage Type'),
-                    onChanged: (val) => setState(() => _selectedStorage = val),
                     items: _storageTypes
                         .map((s) => DropdownMenuItem(value: s, child: Text(s)))
                         .toList(),
+                    onChanged: (v) => setState(() => _storage = v),
                   ),
                   const SizedBox(height: 12),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
                       ElevatedButton(
-                        onPressed: _addOrUpdateIngredient,
+                        onPressed: _save,
                         child: Text(
                           _editingId == null ? 'Add Ingredient' : 'Update',
                         ),
@@ -360,20 +403,18 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
                 ],
               ),
             ),
-            const SizedBox(height: 16),
+            const SizedBox(height: 12),
 
-            // --------- LIST ----------
-            const Text(
-              'Ingredient List',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
+            // List
             Expanded(
-              child: _ingredients.isEmpty
+              child: _loading
+                  ? const Center(child: CircularProgressIndicator())
+                  : _filtered.isEmpty
                   ? const Center(child: Text('No ingredients found.'))
                   : ListView.builder(
-                      itemCount: _ingredients.length,
-                      itemBuilder: (context, index) {
-                        final item = _ingredients[index];
+                      itemCount: _filtered.length,
+                      itemBuilder: (_, i) {
+                        final item = _filtered[i];
                         return Card(
                           child: ListTile(
                             title: Text(item['ingredient_name'] ?? '-'),
@@ -392,15 +433,14 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
                                     Icons.edit,
                                     color: Colors.blue,
                                   ),
-                                  onPressed: () => _editIngredient(item),
+                                  onPressed: () => _edit(item),
                                 ),
                                 IconButton(
                                   icon: const Icon(
                                     Icons.delete,
                                     color: Colors.red,
                                   ),
-                                  onPressed: () =>
-                                      _deleteIngredient(item['id']),
+                                  onPressed: () => _delete(item['id']),
                                 ),
                               ],
                             ),
