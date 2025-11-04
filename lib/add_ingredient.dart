@@ -15,26 +15,23 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
 
   final _nameCtrl = TextEditingController();
   final _costCtrl = TextEditingController();
-  final _vendorCtrl = TextEditingController();
-
+  final _vendorMultiCtrl = TextEditingController(); // comma-separated list
   String? _unit;
   String? _storage;
   String? _category;
 
   // Filters
-  String? _filterName;
+  final _filterNameCtrl = TextEditingController();
+  final _filterVendorCtrl = TextEditingController(); // comma-separated
   String? _filterCategory;
-  String? _filterVendor;
   String? _filterStorage;
 
   String? _editingId;
 
-  // Data
   List<Map<String, dynamic>> _all = <Map<String, dynamic>>[];
   List<Map<String, dynamic>> _filtered = <Map<String, dynamic>>[];
   bool _loading = true;
 
-  // Options
   static const List<String> _units = ['g', 'kg', 'ml', 'ltr', 'L', 'pcs'];
   static const List<String> _storageTypes = ['Dry', 'Fridge', 'Freezer'];
   static const List<String> _categories = [
@@ -54,23 +51,35 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
   void initState() {
     super.initState();
     _loadAll();
+    _filterNameCtrl.addListener(_applyFilters);
+    _filterVendorCtrl.addListener(_applyFilters);
   }
 
   @override
   void dispose() {
     _nameCtrl.dispose();
     _costCtrl.dispose();
-    _vendorCtrl.dispose();
+    _vendorMultiCtrl.dispose();
+    _filterNameCtrl.dispose();
+    _filterVendorCtrl.dispose();
     super.dispose();
   }
 
-  // -------- Load once from DB, then filter locally --------
+  List<String> _parseTags(String raw) {
+    return raw
+        .split(RegExp(r'[,\n]'))
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toSet()
+        .toList();
+  }
+
   Future<void> _loadAll() async {
     setState(() => _loading = true);
     try {
       final resp = await _client
           .from('ingredients_uuid')
-          .select()
+          .select() // vendor_ids will come through as List<dynamic> if present
           .order('ingredient_name', ascending: true);
 
       _all = List<Map<String, dynamic>>.from(resp);
@@ -86,33 +95,51 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
   }
 
   void _applyFilters() {
-    final nameQ = (_filterName ?? '').trim().toLowerCase();
-    final catQ = (_filterCategory ?? '').trim();
-    final venQ = (_filterVendor ?? '').trim().toLowerCase();
-    final stoQ = (_filterStorage ?? '').trim();
+    final q = _filterNameCtrl.text.trim().toLowerCase();
+    final cat = _filterCategory ?? '';
+    final sto = _filterStorage ?? '';
+    final vendorTokens = _parseTags(
+      _filterVendorCtrl.text.toLowerCase(),
+    ); // OR semantics
 
     _filtered = _all.where((row) {
       final name = (row['ingredient_name'] ?? '').toString().toLowerCase();
-      final cat = (row['category'] ?? '').toString();
-      final ven = (row['vendor_id'] ?? '').toString().toLowerCase();
-      final sto = (row['storage_type'] ?? '').toString();
+      if (q.isNotEmpty && !name.contains(q)) return false;
 
-      if (nameQ.isNotEmpty && !name.contains(nameQ)) return false;
-      if (catQ.isNotEmpty && cat != catQ) return false;
-      if (venQ.isNotEmpty && !ven.contains(venQ)) return false;
-      if (stoQ.isNotEmpty && sto != stoQ) return false;
+      if (cat.isNotEmpty && (row['category'] ?? '') != cat) return false;
+      if (sto.isNotEmpty && (row['storage_type'] ?? '') != sto) return false;
+
+      if (vendorTokens.isNotEmpty) {
+        // Build a lowercased vendor list from vendor_ids or fallback to vendor_id
+        final List<String> vendors = [];
+        final arr = row['vendor_ids'];
+        if (arr is List) {
+          for (final v in arr) {
+            final s = v?.toString().trim();
+            if (s != null && s.isNotEmpty) vendors.add(s.toLowerCase());
+          }
+        }
+        if (vendors.isEmpty) {
+          final single = (row['vendor_id'] ?? '').toString().trim();
+          if (single.isNotEmpty) vendors.add(single.toLowerCase());
+        }
+        // match ANY vendor token
+        final anyMatch = vendorTokens.any(
+          (tok) => vendors.any((v) => v.contains(tok)),
+        );
+        if (!anyMatch) return false;
+      }
+
       return true;
     }).toList();
 
-    setState(() {}); // refresh list
+    setState(() {});
   }
 
-  // -------- Create / Update --------
   Future<void> _save() async {
     final name = _nameCtrl.text.trim();
     final cost = double.tryParse(_costCtrl.text.trim());
-    final vendor = _vendorCtrl.text.trim();
-
+    final vendors = _parseTags(_vendorMultiCtrl.text); // keep original casing
     if (name.isEmpty || _unit == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Please fill name and unit')),
@@ -124,7 +151,10 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
       'ingredient_name': name,
       'unit': _unit,
       'cost_per_unit': cost,
-      'vendor_id': vendor.isEmpty ? null : vendor,
+      'vendor_ids': vendors.isEmpty ? null : vendors, // NEW: multi-vendor
+      'vendor_id': vendors.isEmpty
+          ? null
+          : vendors.first, // keep first for compatibility
       'storage_type': _storage,
       'category': _category,
     };
@@ -132,6 +162,7 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
     try {
       if (_editingId == null) {
         await _client.from('ingredients_uuid').insert(data);
+        if (!mounted) return;
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(const SnackBar(content: Text('Added')));
@@ -141,6 +172,7 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
             .update(data)
             .eq('id', _editingId!)
             .select();
+        if (!mounted) return;
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(const SnackBar(content: Text('Updated')));
@@ -155,19 +187,33 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
     }
   }
 
-  // -------- Edit / Delete --------
   void _edit(Map<String, dynamic> row) {
-    _editingId = row['id'] as String?;
+    _editingId = row['id']?.toString();
     _nameCtrl.text = (row['ingredient_name'] ?? '').toString();
     _unit = (row['unit'] ?? '').toString().isEmpty ? null : row['unit'];
     _costCtrl.text = row['cost_per_unit']?.toString() ?? '';
-    _vendorCtrl.text = (row['vendor_id'] ?? '').toString();
     _storage = (row['storage_type'] ?? '').toString().isEmpty
         ? null
         : row['storage_type'];
     _category = (row['category'] ?? '').toString().isEmpty
         ? null
         : row['category'];
+
+    // Load vendors
+    String vendorsStr = '';
+    final arr = row['vendor_ids'];
+    if (arr is List) {
+      final list = arr
+          .map((e) => e?.toString())
+          .whereType<String>()
+          .where((s) => s.trim().isNotEmpty)
+          .toList();
+      if (list.isNotEmpty) vendorsStr = list.join(', ');
+    } else {
+      final v = (row['vendor_id'] ?? '').toString().trim();
+      if (v.isNotEmpty) vendorsStr = v;
+    }
+    _vendorMultiCtrl.text = vendorsStr;
     setState(() {});
   }
 
@@ -176,7 +222,7 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
     _nameCtrl.clear();
     _unit = null;
     _costCtrl.clear();
-    _vendorCtrl.clear();
+    _vendorMultiCtrl.clear();
     _storage = null;
     _category = null;
     setState(() {});
@@ -201,7 +247,6 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
       ),
     );
     if (ok != true) return;
-
     try {
       await _client.from('ingredients_uuid').delete().eq('id', id);
       await _loadAll();
@@ -217,7 +262,6 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
     }
   }
 
-  // -------- UI --------
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -245,14 +289,11 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
                       Expanded(
                         flex: 2,
                         child: TextField(
+                          controller: _filterNameCtrl,
                           decoration: const InputDecoration(
                             labelText: 'Search name',
                             prefixIcon: Icon(Icons.search),
                           ),
-                          onChanged: (v) {
-                            _filterName = v;
-                            _applyFilters();
-                          },
                         ),
                       ),
                       const SizedBox(width: 8),
@@ -262,10 +303,8 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
                           hint: const Text('Category'),
                           items: _categories
                               .map(
-                                (c) => DropdownMenuItem<String>(
-                                  value: c,
-                                  child: Text(c),
-                                ),
+                                (c) =>
+                                    DropdownMenuItem(value: c, child: Text(c)),
                               )
                               .toList(),
                           onChanged: (v) {
@@ -277,13 +316,10 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
                       const SizedBox(width: 8),
                       Expanded(
                         child: TextField(
+                          controller: _filterVendorCtrl,
                           decoration: const InputDecoration(
-                            labelText: 'Vendor contains',
+                            labelText: 'Vendor(s), comma‑separated',
                           ),
-                          onChanged: (v) {
-                            _filterVendor = v;
-                            _applyFilters();
-                          },
                         ),
                       ),
                       const SizedBox(width: 8),
@@ -293,10 +329,8 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
                           hint: const Text('Storage'),
                           items: _storageTypes
                               .map(
-                                (s) => DropdownMenuItem<String>(
-                                  value: s,
-                                  child: Text(s),
-                                ),
+                                (s) =>
+                                    DropdownMenuItem(value: s, child: Text(s)),
                               )
                               .toList(),
                           onChanged: (v) {
@@ -311,9 +345,9 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
                     alignment: Alignment.centerRight,
                     child: TextButton(
                       onPressed: () {
-                        _filterName = null;
+                        _filterNameCtrl.clear();
+                        _filterVendorCtrl.clear();
                         _filterCategory = null;
-                        _filterVendor = null;
                         _filterStorage = null;
                         _applyFilters();
                       },
@@ -361,9 +395,15 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
                     ],
                   ),
                   const SizedBox(height: 8),
+                  // NEW: multi-vendor input
                   TextFormField(
-                    controller: _vendorCtrl,
-                    decoration: const InputDecoration(labelText: 'Vendor'),
+                    controller: _vendorMultiCtrl,
+                    decoration: const InputDecoration(
+                      labelText:
+                          'Vendor(s) — comma separated (e.g., Metro, Al-Fatah)',
+                      helperText:
+                          'You can enter multiple vendors; first is stored as primary.',
+                    ),
                   ),
                   const SizedBox(height: 8),
                   DropdownButtonFormField<String>(
@@ -415,15 +455,38 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
                       itemCount: _filtered.length,
                       itemBuilder: (_, i) {
                         final item = _filtered[i];
+                        final vendorList = (item['vendor_ids'] is List)
+                            ? (item['vendor_ids'] as List)
+                                  .map((e) => e?.toString())
+                                  .whereType<String>()
+                                  .toList()
+                            : <String>[
+                                if ((item['vendor_id'] ?? '')
+                                    .toString()
+                                    .trim()
+                                    .isNotEmpty)
+                                  (item['vendor_id'] as String),
+                              ];
                         return Card(
                           child: ListTile(
                             title: Text(item['ingredient_name'] ?? '-'),
-                            subtitle: Text(
-                              'Unit: ${item['unit'] ?? '-'}'
-                              ' • Cost: ${item['cost_per_unit'] ?? '-'}'
-                              ' • Vendor: ${item['vendor_id'] ?? '-'}'
-                              ' • Category: ${item['category'] ?? '-'}'
-                              ' • Storage: ${item['storage_type'] ?? '-'}',
+                            subtitle: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Unit: ${item['unit'] ?? '-'} • Cost: ${item['cost_per_unit'] ?? '-'}',
+                                ),
+                                Text(
+                                  'Category: ${item['category'] ?? '-'} • Storage: ${item['storage_type'] ?? '-'}',
+                                ),
+                                if (vendorList.isNotEmpty)
+                                  Wrap(
+                                    spacing: 6,
+                                    children: vendorList
+                                        .map((v) => Chip(label: Text(v)))
+                                        .toList(),
+                                  ),
+                              ],
                             ),
                             trailing: Row(
                               mainAxisSize: MainAxisSize.min,

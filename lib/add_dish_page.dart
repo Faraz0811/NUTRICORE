@@ -17,6 +17,15 @@ class _AddDishPageState extends State<AddDishPage> {
   bool _saving = false;
   String? _nameErr;
 
+  // NEW: meal types multi-select
+  static const List<String> _mealOptions = [
+    'breakfast',
+    'lunch',
+    'dinner',
+    'snack',
+  ];
+  final Set<String> _selectedMeals = <String>{};
+
   @override
   void dispose() {
     _nameCtrl.dispose();
@@ -30,19 +39,15 @@ class _AddDishPageState extends State<AddDishPage> {
       setState(() => _nameErr = 'Dish name is required');
       return;
     }
-    try {
-      final existing = await _client
-          .from('dishes_new')
-          .select('id')
-          .eq('name', name);
-      setState(() {
-        _nameErr = (existing is List && existing.isNotEmpty)
-            ? 'A dish with this name already exists'
-            : null;
-      });
-    } catch (_) {
-      // keep UX smooth; no-op on network error here
-    }
+    final existing = await _client
+        .from('dishes_new')
+        .select('id')
+        .eq('name', name);
+    setState(
+      () => _nameErr = (existing is List && existing.isNotEmpty)
+          ? 'A dish with this name already exists'
+          : null,
+    );
   }
 
   void _bumpServings(int delta) {
@@ -53,7 +58,6 @@ class _AddDishPageState extends State<AddDishPage> {
 
   Future<void> _save() async {
     if (_saving) return;
-
     if (!_formKey.currentState!.validate()) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Please fix the highlighted fields')),
@@ -63,10 +67,10 @@ class _AddDishPageState extends State<AddDishPage> {
 
     final name = _nameCtrl.text.trim();
     final servings = int.parse(_servingsCtrl.text.trim());
+    final mealTypes = _selectedMeals.map((s) => s.toLowerCase()).toList();
 
     setState(() => _saving = true);
     try {
-      // final duplicate check to avoid unique-index error
       final dup = await _client
           .from('dishes_new')
           .select('id')
@@ -75,20 +79,22 @@ class _AddDishPageState extends State<AddDishPage> {
         setState(() => _nameErr = 'A dish with this name already exists');
         return;
       }
-
       final inserted = await _client
           .from('dishes_new')
-          .insert({'name': name, 'total_servings': servings})
+          .insert({
+            'name': name,
+            'total_servings': servings,
+            'meal_types': mealTypes,
+          })
           .select('id')
           .single();
 
       final dishId = inserted['id'] as String;
-
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Created "$name" ($servings servings)')),
       );
-      Navigator.pop(context, dishId); // return id to caller
+      Navigator.pop(context, dishId);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(
@@ -167,6 +173,37 @@ class _AddDishPageState extends State<AddDishPage> {
                   ),
                 ],
               ),
+              const SizedBox(height: 12),
+
+              // NEW: Meal types multi-select
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  'Meal type(s)',
+                  style: Theme.of(context).textTheme.titleSmall,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: -8,
+                children: _mealOptions.map((t) {
+                  final sel = _selectedMeals.contains(t);
+                  return FilterChip(
+                    selected: sel,
+                    label: Text(t[0].toUpperCase() + t.substring(1)),
+                    onSelected: (v) {
+                      setState(() {
+                        if (v)
+                          _selectedMeals.add(t);
+                        else
+                          _selectedMeals.remove(t);
+                      });
+                    },
+                  );
+                }).toList(),
+              ),
+
               const Spacer(),
               SizedBox(
                 width: double.infinity,

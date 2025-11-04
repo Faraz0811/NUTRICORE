@@ -1,9 +1,8 @@
 // ================================
-// 📄 add_dish.dart
-// Recipe Builder (Supabase): assign ingredients to a dish
-// - Search pickers for Dish & Ingredient (bottom sheet)
-// - Optional initialDishId so Dishes page can preselect a dish
-// - No red validation borders until you press Save
+// 📄 add_dish.dart — Recipe Builder (Supabase)
+// - Search pickers for Dish & Ingredient
+// - NEW: meal_types on dishes (edit + save for existing, set on create)
+// - No red validation until Save
 // ================================
 
 import 'package:flutter/material.dart';
@@ -12,22 +11,18 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 class AddDishIngredientPage extends StatefulWidget {
   const AddDishIngredientPage({Key? key, this.initialDishId}) : super(key: key);
-
-  /// If provided, we start with this dish selected.
   final String? initialDishId;
-
   @override
   State<AddDishIngredientPage> createState() => _AddDishIngredientPageState();
 }
 
 class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
   final _formKey = GlobalKey<FormState>();
+  final _client = Supabase.instance.client;
 
   final _dishNameController = TextEditingController();
   final _totalServingsController = TextEditingController();
   final _quantityController = TextEditingController();
-
-  final _client = Supabase.instance.client;
 
   // Lookups
   List<Map<String, dynamic>> _ingredients = [];
@@ -36,6 +31,15 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
   // Selections
   String? _selectedIngredientId;
   String? _selectedDishId;
+
+  // Meal types
+  static const List<String> _mealOptions = [
+    'breakfast',
+    'lunch',
+    'dinner',
+    'snack',
+  ];
+  final Set<String> _selectedMealTypes = <String>{};
 
   // UI state
   bool _useExistingDish = true;
@@ -56,8 +60,6 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
     super.dispose();
   }
 
-  // ---------- Lookups ----------
-
   Future<void> _loadLookups() async {
     setState(() => _loadingLookups = true);
     try {
@@ -68,17 +70,17 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
 
       final dishesResp = await _client
           .from('dishes_new')
-          .select('id, name, total_servings')
+          .select('id, name, total_servings, meal_types')
           .order('name', ascending: true);
 
-      setState(() {
-        _ingredients = List<Map<String, dynamic>>.from(ingredientsResp);
-        _dishes = List<Map<String, dynamic>>.from(dishesResp);
-        if (widget.initialDishId != null) {
-          _useExistingDish = true;
-          _selectedDishId = widget.initialDishId;
-        }
-      });
+      _ingredients = List<Map<String, dynamic>>.from(ingredientsResp);
+      _dishes = List<Map<String, dynamic>>.from(dishesResp);
+
+      if (widget.initialDishId != null) {
+        _useExistingDish = true;
+        _selectedDishId = widget.initialDishId;
+        _syncMealTypesFromSelectedDish();
+      }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(
@@ -90,22 +92,36 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
     }
   }
 
+  void _syncMealTypesFromSelectedDish() {
+    _selectedMealTypes.clear();
+    final d = _dishes.firstWhere(
+      (x) => x['id'] == _selectedDishId,
+      orElse: () => {},
+    );
+    final arr = (d is Map && d['meal_types'] is List)
+        ? List.from(d['meal_types'])
+        : <dynamic>[];
+    for (final v in arr) {
+      if (v is String && v.isNotEmpty) _selectedMealTypes.add(v.toLowerCase());
+    }
+    setState(() {});
+  }
+
   Future<void> _refreshDishesAndSelect(String dishId) async {
     try {
       final dishesResp = await _client
           .from('dishes_new')
-          .select('id, name, total_servings')
+          .select('id, name, total_servings, meal_types')
           .order('name', ascending: true);
       setState(() {
         _dishes = List<Map<String, dynamic>>.from(dishesResp);
         _selectedDishId = dishId;
-        _useExistingDish = true;
       });
+      _syncMealTypesFromSelectedDish();
     } catch (_) {}
   }
 
   // ---------- Search picker (bottom sheet) ----------
-
   Future<String?> _openSearchPicker({
     required String title,
     required List<Map<String, dynamic>> source,
@@ -118,7 +134,6 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
       builder: (ctx) {
         final searchCtrl = TextEditingController();
         List<Map<String, dynamic>> filtered = List.of(source);
-
         void apply(String q) {
           final qq = q.trim().toLowerCase();
           filtered = source.where((m) {
@@ -186,7 +201,6 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
   }
 
   // ---------- Validators ----------
-
   String? _validateDishName(String? v) {
     if (_useExistingDish) return null;
     final t = (v ?? '').trim();
@@ -204,7 +218,6 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
 
   String? _validateIngredient(String? v) =>
       v == null ? 'Select an ingredient' : null;
-
   String? _validateQuantity(String? v) {
     final t = (v ?? '').trim();
     if (t.isEmpty) return 'Enter quantity';
@@ -214,11 +227,9 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
   }
 
   // ---------- Save / Upsert ----------
-
   Future<void> _addOrUpdateDishIngredient() async {
     if (_saving) return;
     FocusScope.of(context).unfocus();
-
     if (!(_formKey.currentState?.validate() ?? false)) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Please fix the highlighted fields')),
@@ -253,6 +264,10 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
       } else {
         final name = _dishNameController.text.trim();
         final totalServings = int.parse(_totalServingsController.text.trim());
+        final mealTypes = _selectedMealTypes
+            .map((e) => e.toLowerCase())
+            .toList();
+
         final existing = await _client
             .from('dishes_new')
             .select('id')
@@ -262,7 +277,11 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
         } else {
           final inserted = await _client
               .from('dishes_new')
-              .insert({'name': name, 'total_servings': totalServings})
+              .insert({
+                'name': name,
+                'total_servings': totalServings,
+                'meal_types': mealTypes,
+              })
               .select('id')
               .single();
           dishId = inserted['id'] as String;
@@ -314,7 +333,26 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
     }
   }
 
-  // ---------- UI ----------
+  Future<void> _saveMealTypesForDish() async {
+    if (_selectedDishId == null) return;
+    final types = _selectedMealTypes.map((e) => e.toLowerCase()).toList();
+    try {
+      await _client
+          .from('dishes_new')
+          .update({'meal_types': types})
+          .eq('id', _selectedDishId!);
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Dish types saved')));
+      await _refreshDishesAndSelect(_selectedDishId!);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Save failed: $e')));
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -337,8 +375,10 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
                         ChoiceChip(
                           label: const Text('Use existing dish'),
                           selected: _useExistingDish,
-                          onSelected: (_) =>
-                              setState(() => _useExistingDish = true),
+                          onSelected: (_) {
+                            setState(() => _useExistingDish = true);
+                            _syncMealTypesFromSelectedDish();
+                          },
                         ),
                         ChoiceChip(
                           label: const Text('Create new dish'),
@@ -371,8 +411,10 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
                                     ),
                                   )
                                   .toList(),
-                              onChanged: (v) =>
-                                  setState(() => _selectedDishId = v),
+                              onChanged: (v) {
+                                setState(() => _selectedDishId = v);
+                                _syncMealTypesFromSelectedDish();
+                              },
                             ),
                           ),
                           const SizedBox(width: 8),
@@ -388,11 +430,53 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
                               );
                               if (picked != null) {
                                 setState(() => _selectedDishId = picked);
+                                _syncMealTypesFromSelectedDish();
                               }
                             },
                           ),
                         ],
                       ),
+                      const SizedBox(height: 12),
+
+                      // NEW: Meal types editor for EXISTING dish
+                      if (_selectedDishId != null) ...[
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text(
+                            'Meal type(s)',
+                            style: Theme.of(context).textTheme.titleSmall,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: -8,
+                          children: _mealOptions.map((t) {
+                            final sel = _selectedMealTypes.contains(t);
+                            return FilterChip(
+                              selected: sel,
+                              label: Text(t[0].toUpperCase() + t.substring(1)),
+                              onSelected: (v) {
+                                setState(() {
+                                  if (v)
+                                    _selectedMealTypes.add(t);
+                                  else
+                                    _selectedMealTypes.remove(t);
+                                });
+                              },
+                            );
+                          }).toList(),
+                        ),
+                        const SizedBox(height: 8),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: ElevatedButton.icon(
+                            onPressed: _saveMealTypesForDish,
+                            icon: const Icon(Icons.save),
+                            label: const Text('Save dish types'),
+                          ),
+                        ),
+                      ],
                     ] else ...[
                       TextFormField(
                         controller: _dishNameController,
@@ -415,10 +499,40 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
                         ],
                         validator: _validateServings,
                       ),
+                      const SizedBox(height: 12),
+                      // NEW: pick types when creating new dish
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          'Meal type(s)',
+                          style: Theme.of(context).textTheme.titleSmall,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: -8,
+                        children: _mealOptions.map((t) {
+                          final sel = _selectedMealTypes.contains(t);
+                          return FilterChip(
+                            selected: sel,
+                            label: Text(t[0].toUpperCase() + t.substring(1)),
+                            onSelected: (v) {
+                              setState(() {
+                                if (v)
+                                  _selectedMealTypes.add(t);
+                                else
+                                  _selectedMealTypes.remove(t);
+                              });
+                            },
+                          );
+                        }).toList(),
+                      ),
                     ],
 
                     const SizedBox(height: 16),
 
+                    // Ingredient + quantity
                     Row(
                       children: [
                         Expanded(
@@ -461,9 +575,7 @@ class _AddDishIngredientPageState extends State<AddDishIngredientPage> {
                         ),
                       ],
                     ),
-
                     const SizedBox(height: 12),
-
                     TextFormField(
                       controller: _quantityController,
                       decoration: const InputDecoration(

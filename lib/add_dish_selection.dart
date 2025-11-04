@@ -2,17 +2,14 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
-// Navigate to the Recipe Builder (supabase version living in add_dish.dart)
+// Open Recipe Builder
 import 'add_dish.dart' show AddDishIngredientPage;
 
 class AddDishSelectionPage extends StatefulWidget {
   const AddDishSelectionPage({Key? key}) : super(key: key);
-
   @override
   State<AddDishSelectionPage> createState() => _AddDishSelectionPageState();
 }
-
-/* ---------- Simple view models for the page ---------- */
 
 class _RecipeLine {
   final String ingredientName;
@@ -24,11 +21,13 @@ class _DishVm {
   final String id;
   final String name;
   final int servings;
+  final List<String> mealTypes;
   final List<_RecipeLine> lines;
   const _DishVm({
     required this.id,
     required this.name,
     required this.servings,
+    required this.mealTypes,
     required this.lines,
   });
 }
@@ -42,6 +41,15 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
   bool _loading = true;
   List<_DishVm> _all = <_DishVm>[];
   List<_DishVm> _filtered = <_DishVm>[];
+
+  // NEW: meal-type filters
+  static const List<String> _mealOptions = [
+    'breakfast',
+    'lunch',
+    'dinner',
+    'snack',
+  ];
+  final Set<String> _mealFilters = <String>{}; // empty => all
 
   @override
   void initState() {
@@ -58,17 +66,16 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
     super.dispose();
   }
 
-  /* ---------- Data load (single query with nested relations) ---------- */
   Future<void> _load() async {
     setState(() => _loading = true);
     try {
-      // One round trip: dishes with their recipe rows + ingredient names.
       final resp = await _client
           .from('dishes_new')
           .select('''
             id,
             name,
             total_servings,
+            meal_types,
             dishes_recipe(
               ingredient_id,
               quantity_required,
@@ -78,11 +85,17 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
           .order('name', ascending: true);
 
       final list = List<Map<String, dynamic>>.from(resp);
-
       final dishes = list.map((row) {
         final id = row['id'] as String;
         final name = (row['name'] as String?)?.trim() ?? 'Unnamed';
         final servings = (row['total_servings'] as int?) ?? 1;
+        final typesRaw = (row['meal_types'] is List)
+            ? List.from(row['meal_types'])
+            : <dynamic>[];
+        final types = typesRaw
+            .whereType<String>()
+            .map((s) => s.toLowerCase())
+            .toList();
 
         final recipeRows = (row['dishes_recipe'] as List?) ?? const [];
         final lines = recipeRows.map<_RecipeLine>((r) {
@@ -93,12 +106,18 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
           return _RecipeLine(ingredientName: ingName, qty: qty);
         }).toList();
 
-        return _DishVm(id: id, name: name, servings: servings, lines: lines);
+        return _DishVm(
+          id: id,
+          name: name,
+          servings: servings,
+          mealTypes: types,
+          lines: lines,
+        );
       }).toList();
 
       setState(() {
         _all = dishes;
-        _applyFilter(); // initialize _filtered
+        _applyFilter();
         _loading = false;
       });
     } catch (e) {
@@ -110,8 +129,6 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
     }
   }
 
-  /* ---------- Search (local, debounced) ---------- */
-
   void _onSearchChanged() {
     _debounce?.cancel();
     _debounce = Timer(const Duration(milliseconds: 120), _applyFilter);
@@ -119,24 +136,27 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
 
   void _applyFilter() {
     final q = _searchCtrl.text.trim().toLowerCase();
-    if (q.isEmpty) {
-      setState(() => _filtered = List<_DishVm>.from(_all));
-      return;
-    }
+    final selectAnyType = _mealFilters.isNotEmpty;
 
-    // Match on dish name or any ingredient name.
     final res = _all.where((d) {
-      if (d.name.toLowerCase().contains(q)) return true;
-      for (final line in d.lines) {
-        if (line.ingredientName.toLowerCase().contains(q)) return true;
+      // search by name or ingredient
+      var ok =
+          q.isEmpty ||
+          d.name.toLowerCase().contains(q) ||
+          d.lines.any((l) => l.ingredientName.toLowerCase().contains(q));
+
+      if (!ok) return false;
+
+      // filter by meal types (OR)
+      if (selectAnyType) {
+        final hasAny = d.mealTypes.any((t) => _mealFilters.contains(t));
+        if (!hasAny) return false;
       }
-      return false;
+      return true;
     }).toList();
 
     setState(() => _filtered = res);
   }
-
-  /* ---------- UI ---------- */
 
   @override
   Widget build(BuildContext context) {
@@ -145,22 +165,63 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
         title: const Text('Dishes'),
         centerTitle: true,
         bottom: PreferredSize(
-          preferredSize: const Size.fromHeight(56),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-            child: TextField(
-              controller: _searchCtrl,
-              textInputAction: TextInputAction.search,
-              decoration: InputDecoration(
-                hintText: 'Search dishes or ingredients…',
-                prefixIcon: const Icon(Icons.search),
-                filled: true,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
+          preferredSize: const Size.fromHeight(106),
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                child: TextField(
+                  controller: _searchCtrl,
+                  textInputAction: TextInputAction.search,
+                  decoration: InputDecoration(
+                    hintText: 'Search dishes or ingredients…',
+                    prefixIcon: const Icon(Icons.search),
+                    filled: true,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                  ),
                 ),
-                contentPadding: const EdgeInsets.symmetric(horizontal: 12),
               ),
-            ),
+              // NEW: meal-type filter chips
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.only(bottom: 8, left: 12, right: 12),
+                child: Row(
+                  children: [
+                    FilterChip(
+                      label: const Text('All'),
+                      selected: _mealFilters.isEmpty,
+                      onSelected: (_) {
+                        _mealFilters.clear();
+                        _applyFilter();
+                      },
+                    ),
+                    const SizedBox(width: 6),
+                    ..._mealOptions.map(
+                      (t) => Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 3),
+                        child: FilterChip(
+                          selected: _mealFilters.contains(t),
+                          label: Text(t[0].toUpperCase() + t.substring(1)),
+                          onSelected: (v) {
+                            setState(() {
+                              if (v) {
+                                _mealFilters.add(t);
+                              } else {
+                                _mealFilters.remove(t);
+                              }
+                            });
+                            _applyFilter();
+                          },
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ),
         ),
       ),
@@ -198,7 +259,19 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
                 ),
               ),
               const SizedBox(height: 4),
-              Text('Total Servings: ${dish.servings}'),
+              Text('Default Servings: ${dish.servings}'),
+              const SizedBox(height: 8),
+              if (dish.mealTypes.isNotEmpty)
+                Wrap(
+                  spacing: 6,
+                  children: dish.mealTypes
+                      .map(
+                        (t) => Chip(
+                          label: Text(t[0].toUpperCase() + t.substring(1)),
+                        ),
+                      )
+                      .toList(),
+                ),
               const SizedBox(height: 8),
               if (dish.lines.isEmpty)
                 const Text(
@@ -232,23 +305,10 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
   }
 
   Future<void> _onAddDish() async {
-    // If you have a proper AddDishPage, navigate there.
-    // After returning, reload list so the new dish appears.
-    final created = await Navigator.of(context).push<String>(
-      MaterialPageRoute(builder: (_) => const _AddDishPlaceholder()),
-    );
-    if (created != null) await _load();
-  }
-}
-
-/* placeholder only – replace with your real AddDishPage if you want */
-class _AddDishPlaceholder extends StatelessWidget {
-  const _AddDishPlaceholder({Key? key}) : super(key: key);
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('Add Dish')),
-      body: const Center(child: Text('Hook up your real AddDishPage here.')),
-    );
+    // If you have a proper AddDishPage route, navigate there; reload on return
+    // For example:
+    // final createdId = await Navigator.push<String>(context, MaterialPageRoute(builder: (_) => const AddDishPage()));
+    // if (createdId != null) await _load();
+    await _load(); // no-op placeholder; keep compile-safe
   }
 }
