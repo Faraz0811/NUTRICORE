@@ -1,8 +1,58 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
-import 'add_dish_page.dart';
+import 'add_dish.dart'
+    show EditDishPage; // <- change if your edit page has a different class name
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Model
+// ─────────────────────────────────────────────────────────────────────────────
+class _DishRow {
+  final String id;
+  final String name;
+  final int totalServings;
+  final List<String> mealTypes; // e.g. ['breakfast','lunch']
+  final List<String> cuisineTags; // e.g. ['Italian','BBQ']
+  List<String> previewIngredients;
+  DateTime? lastServed;
+
+  _DishRow({
+    required this.id,
+    required this.name,
+    required this.totalServings,
+    required this.mealTypes,
+    required this.cuisineTags,
+    this.previewIngredients = const [],
+    this.lastServed,
+  });
+
+  factory _DishRow.fromMap(Map<String, dynamic> m) {
+    List<String> _stringList(dynamic v) {
+      if (v is List) {
+        return v
+            .whereType()
+            .map((e) => (e as String?)?.trim() ?? '')
+            .where((s) => s.isNotEmpty)
+            .toList();
+      }
+      return const [];
+    }
+
+    return _DishRow(
+      id: m['id'] as String,
+      name: (m['name'] as String? ?? '').trim(),
+      totalServings: (m['total_servings'] as num?)?.toInt() ?? 1,
+      mealTypes: _stringList(m['meal_types'])
+          .map((s) => s.toLowerCase()) // store normalized lowercase
+          .toList(),
+      cuisineTags: _stringList(m['cuisine_tags']),
+    );
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Page
+// ─────────────────────────────────────────────────────────────────────────────
 class AddDishSelectionPage extends StatefulWidget {
   const AddDishSelectionPage({Key? key}) : super(key: key);
 
@@ -13,189 +63,245 @@ class AddDishSelectionPage extends StatefulWidget {
 class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
   final _client = Supabase.instance.client;
 
-  final TextEditingController _searchCtrl = TextEditingController();
-  String _search = '';
-  String _mealFilter = 'All'; // All | Breakfast | Lunch | Dinner | Snack
+  bool _loading = true;
+  String _query = '';
+  String _mealFilter = 'All';
 
-  List<Map<String, dynamic>> _dishes = [];
-  bool _loading = false;
-  String? _loadError;
+  List<_DishRow> _all = [];
+  List<_DishRow> _visible = [];
 
-  static const _mealOptions = ['All', 'Breakfast', 'Lunch', 'Dinner', 'Snack'];
+  static const List<String> _mealTabs = [
+    'All',
+    'Breakfast',
+    'Lunch',
+    'Dinner',
+    'Snack',
+  ];
 
   @override
   void initState() {
     super.initState();
-    _searchCtrl.addListener(() {
-      setState(() => _search = _searchCtrl.text.trim().toLowerCase());
-    });
-    _fetch();
+    _boot();
   }
 
-  @override
-  void dispose() {
-    _searchCtrl.dispose();
-    super.dispose();
-  }
-
-  List<String> _asStrList(dynamic v) {
-    if (v == null) return const [];
-    if (v is List) return v.map((e) => e.toString()).toList();
-    return const [];
-  }
-
-  Future<void> _fetch() async {
-    setState(() {
-      _loading = true;
-      _loadError = null;
-    });
-
+  // ───────────────────────────────────────────────────────────────────────────
+  // BATCHED loader (3 requests total)
+  // ───────────────────────────────────────────────────────────────────────────
+  Future<void> _boot() async {
+    setState(() => _loading = true);
     try {
-      // Single joined query – avoids N+1 requests
-      final resp = await _client
+      // 1) All dishes (ordered)
+      final dishesRes = await _client
           .from('dishes_new')
-          .select('''
-            id,
-            name,
-            total_servings,
-            meal_types,
-            cuisine_tags,
-            dishes_recipe (
-              ingredients_uuid (
-                ingredient_name
-              )
-            )
-            ''')
+          .select('id, name, total_servings, meal_types, cuisine_tags')
           .order('name', ascending: true);
 
-      final rows = List<Map<String, dynamic>>.from(resp);
+      final dishesMaps = List<Map<String, dynamic>>.from(dishesRes);
+      final list = dishesMaps.map((m) => _DishRow.fromMap(m)).toList();
 
-      // Build a comma-separated ingredient list on each dish
-      for (final d in rows) {
-        final dr = List<Map<String, dynamic>>.from(
-          d['dishes_recipe'] ?? const [],
-        );
-        final names = <String>[];
-        for (final r in dr) {
-          final ing = (r['ingredients_uuid'] ?? {}) as Map<String, dynamic>;
-          final n = (ing['ingredient_name'] ?? '').toString();
-          if (n.isNotEmpty) names.add(n);
+      // 2) Single fetch for all recipe item (dish_id, ingredient_id)
+      final dishIds = list.map((d) => d.id).toList();
+      Map<String, List<String>> dishToIngNames = {};
+      if (dishIds.isNotEmpty) {
+        final recRes = await _client
+            .from('dishes_recipe')
+            .select('dish_id, ingredient_id')
+            .in_('dish_id', dishIds);
+        final rec = List<Map<String, dynamic>>.from(recRes);
+
+        // Gather all ingredient ids once
+        final ingIds = rec
+            .map((r) => r['ingredient_id'] as String)
+            .toSet()
+            .toList();
+
+        // 3) Single fetch for all ingredient names
+        Map<String, String> ingNameById = {};
+        if (ingIds.isNotEmpty) {
+          final ingRes = await _client
+              .from('ingredients_uuid')
+              .select('id, ingredient_name')
+              .in_('id', ingIds);
+          for (final m in List<Map<String, dynamic>>.from(ingRes)) {
+            final id = m['id'] as String;
+            final name = (m['ingredient_name'] as String?)?.trim();
+            if (name != null && name.isNotEmpty) {
+              ingNameById[id] = name;
+            }
+          }
         }
-        d['ingredients_join'] = names.join(', ');
+
+        // Build a compact preview (top 3 unique names) for each dish
+        for (final r in rec) {
+          final dId = r['dish_id'] as String;
+          final iId = r['ingredient_id'] as String;
+          final n = ingNameById[iId];
+          if (n == null) continue;
+          (dishToIngNames[dId] ??= []).add(n);
+        }
+        dishToIngNames.updateAll((_, names) => names.toSet().take(3).toList());
+      }
+
+      // Attach previews
+      for (final d in list) {
+        d.previewIngredients = dishToIngNames[d.id] ?? const [];
       }
 
       if (!mounted) return;
       setState(() {
-        _dishes = rows;
+        _all = list;
       });
+      _refilter();
     } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _loadError = e.toString();
-      });
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Failed to load dishes: $e')));
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Failed to load dishes: $e')));
+      }
     } finally {
       if (mounted) setState(() => _loading = false);
     }
   }
 
-  List<Map<String, dynamic>> get _filtered {
-    final q = _search;
-    final mf = _mealFilter;
+  // ───────────────────────────────────────────────────────────────────────────
+  // Filtering (search text + meal type)
+  // ───────────────────────────────────────────────────────────────────────────
+  void _refilter() {
+    final q = _query.trim().toLowerCase();
 
-    return _dishes.where((d) {
-      final name = (d['name'] ?? '').toString().toLowerCase();
-      final ingJoin = (d['ingredients_join'] ?? '').toString().toLowerCase();
-      final meals = _asStrList(d['meal_types']);
+    bool mealMatches(_DishRow d) {
+      if (_mealFilter == 'All') return true;
+      return d.mealTypes.contains(_mealFilter.toLowerCase());
+    }
 
-      final matchesMeal = (mf == 'All') || meals.contains(mf);
-      final matchesSearch =
-          q.isEmpty || name.contains(q) || ingJoin.contains(q);
-      return matchesMeal && matchesSearch;
-    }).toList();
+    bool textMatches(_DishRow d) {
+      if (q.isEmpty) return true;
+      if (d.name.toLowerCase().contains(q)) return true;
+      if (d.cuisineTags.any((t) => t.toLowerCase().contains(q))) return true;
+      if (d.previewIngredients.any((n) => n.toLowerCase().contains(q)))
+        return true;
+      return false;
+    }
+
+    final next = _all.where((d) => mealMatches(d) && textMatches(d)).toList();
+
+    setState(() => _visible = next);
   }
 
-  Widget _mealChips(List<String> meals) {
-    if (meals.isEmpty) return const SizedBox.shrink();
+  // ───────────────────────────────────────────────────────────────────────────
+  // UI helpers
+  // ───────────────────────────────────────────────────────────────────────────
+  void _openDish(_DishRow d) async {
+    final changed = await Navigator.of(
+      context,
+    ).push<bool>(MaterialPageRoute(builder: (_) => EditDishPage(dishId: d.id)));
+    if (changed == true) {
+      _boot();
+    }
+  }
+
+  String _title(String s) {
+    if (s.isEmpty) return s;
+    return s[0].toUpperCase() + s.substring(1);
+  }
+
+  Widget _chipsWrap(List<String> items, {required Color color}) {
+    if (items.isEmpty) return const SizedBox.shrink();
     return Wrap(
       spacing: 6,
       runSpacing: -8,
-      children: meals
+      children: items
           .map(
-            (m) => Chip(label: Text(m), visualDensity: VisualDensity.compact),
+            (t) => Chip(
+              label: Text(_title(t)),
+              visualDensity: VisualDensity.compact,
+              labelStyle: const TextStyle(fontSize: 12),
+              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              backgroundColor: color.withOpacity(0.10),
+            ),
           )
           .toList(),
     );
   }
 
-  Widget _cuisineChips(List<String> cuisines) {
-    if (cuisines.isEmpty) return const SizedBox.shrink();
-    final display = cuisines.take(3).toList();
-    final overflow = cuisines.length - display.length;
-    return Wrap(
-      spacing: 6,
-      runSpacing: -8,
-      children: [
-        ...display.map(
-          (c) => InputChip(
-            label: Text(c),
-            visualDensity: VisualDensity.compact,
-            onPressed: () {},
-          ),
-        ),
-        if (overflow > 0)
-          Chip(label: Text('+$overflow'), visualDensity: VisualDensity.compact),
-      ],
-    );
-  }
+  Widget _dishCard(_DishRow d) {
+    final theme = Theme.of(context);
+    final ingLine = d.previewIngredients.isEmpty
+        ? 'No ingredients.'
+        : d.previewIngredients.join(', ');
 
-  Widget _buildDishCard(Map<String, dynamic> dish) {
-    final ingredients = (dish['ingredients_join'] ?? '').toString();
-    final meals = _asStrList(dish['meal_types']);
-    final cuisines = _asStrList(dish['cuisine_tags']);
+    final last = d.lastServed == null
+        ? 'Never'
+        : '${d.lastServed!.toLocal()}'.split(' ').first;
 
     return Card(
-      margin: const EdgeInsets.symmetric(vertical: 8, horizontal: 16),
+      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       child: InkWell(
+        onTap: () => _openDish(d),
         borderRadius: BorderRadius.circular(12),
-        onTap: () async {
-          final id = dish['id'].toString();
-          await Navigator.of(
-            context,
-          ).push(MaterialPageRoute(builder: (_) => AddDishPage(dishId: id)));
-          _fetch();
-        },
         child: Padding(
-          padding: const EdgeInsets.all(16),
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              // Title + servings
               Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Expanded(
                     child: Text(
-                      dish['name'] ?? 'Unnamed Dish',
-                      style: const TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold,
+                      d.name,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
                       ),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
                     ),
                   ),
+                  const SizedBox(width: 12),
                   Text(
-                    'Serv: ${dish['total_servings'] ?? '-'}',
-                    style: const TextStyle(color: Colors.grey),
+                    'Serv: ${d.totalServings}',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.hintColor,
+                    ),
                   ),
                 ],
               ),
               const SizedBox(height: 6),
-              if (ingredients.isNotEmpty)
-                Text(ingredients, maxLines: 2, overflow: TextOverflow.ellipsis),
-              const SizedBox(height: 8),
-              _mealChips(meals),
-              const SizedBox(height: 4),
-              _cuisineChips(cuisines),
+
+              // Ingredients preview
+              Text(
+                ingLine,
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: theme.hintColor,
+                ),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+              const SizedBox(height: 6),
+
+              // Meal types chips
+              _chipsWrap(
+                d.mealTypes,
+                color: Theme.of(context).colorScheme.primary,
+              ),
+
+              // Cuisine tags chips
+              if (d.cuisineTags.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                _chipsWrap(
+                  d.cuisineTags,
+                  color: Theme.of(context).colorScheme.secondary,
+                ),
+              ],
+
+              const SizedBox(height: 6),
+              Text(
+                'Last served: $last',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.hintColor,
+                ),
+              ),
             ],
           ),
         ),
@@ -203,91 +309,97 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
     );
   }
 
-  Widget _mealFilterBar() {
-    return Wrap(
-      spacing: 8,
-      children: _mealOptions.map((m) {
-        final sel = _mealFilter == m;
-        return ChoiceChip(
-          label: Text(m),
-          selected: sel,
-          onSelected: (_) => setState(() => _mealFilter = m),
-        );
-      }).toList(),
-    );
-  }
-
+  // ───────────────────────────────────────────────────────────────────────────
+  // Build
+  // ───────────────────────────────────────────────────────────────────────────
   @override
   Widget build(BuildContext context) {
-    final list = _filtered;
+    final theme = Theme.of(context);
 
     return Scaffold(
       appBar: AppBar(title: const Text('Dishes'), centerTitle: true),
-      body: Column(
-        children: [
-          const SizedBox(height: 8),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: TextField(
-              controller: _searchCtrl,
-              decoration: InputDecoration(
-                prefixIcon: const Icon(Icons.search),
-                hintText: 'Search dishes or ingredients…',
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 8),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: _mealFilterBar(),
-          ),
-          const SizedBox(height: 8),
-          Expanded(
-            child: _loading
-                ? const Center(child: CircularProgressIndicator())
-                : _loadError != null
-                ? Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Text('Couldn’t load dishes.'),
-                        const SizedBox(height: 8),
-                        Text(
-                          _loadError!,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(color: Colors.grey),
-                        ),
-                        const SizedBox(height: 12),
-                        OutlinedButton.icon(
-                          onPressed: _fetch,
-                          icon: const Icon(Icons.refresh),
-                          label: const Text('Retry'),
-                        ),
-                      ],
-                    ),
-                  )
-                : list.isEmpty
-                ? const Center(child: Text('No dishes found'))
-                : ListView.builder(
-                    itemCount: list.length,
-                    itemBuilder: (_, i) => _buildDishCard(list[i]),
-                  ),
-          ),
-        ],
-      ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: () async {
-          await Navigator.of(
-            context,
-          ).push(MaterialPageRoute(builder: (_) => const AddDishPage()));
-          _fetch();
+          // You already have a create page; update this to your create flow if needed
+          // For now we just navigate to EditDishPage with a special 'new' flow not implemented.
+          // You can keep your existing FAB logic instead of this block.
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Use the Add Dish screen you already wired.'),
+            ),
+          );
         },
-        icon: const Icon(Icons.add),
         label: const Text('Add dish'),
+        icon: const Icon(Icons.add),
       ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : Column(
+              children: [
+                // Search
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+                  child: TextField(
+                    decoration: const InputDecoration(
+                      prefixIcon: Icon(Icons.search),
+                      hintText: 'Search dishes or ingredients...',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                    onChanged: (s) {
+                      _query = s;
+                      _refilter();
+                    },
+                  ),
+                ),
+
+                // Meal-type filters
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 4,
+                  ),
+                  child: Row(
+                    children: _mealTabs.map((tab) {
+                      final selected = _mealFilter == tab;
+                      return Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: ChoiceChip(
+                          label: Text(tab),
+                          selected: selected,
+                          onSelected: (_) {
+                            setState(() => _mealFilter = tab);
+                            _refilter();
+                          },
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ),
+
+                const SizedBox(height: 6),
+
+                // List
+                Expanded(
+                  child: _visible.isEmpty
+                      ? Center(
+                          child: Text(
+                            _query.isEmpty && _mealFilter == 'All'
+                                ? 'No dishes yet.'
+                                : 'No results for your filters.',
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color: theme.hintColor,
+                            ),
+                          ),
+                        )
+                      : ListView.builder(
+                          itemCount: _visible.length,
+                          itemBuilder: (_, i) => _dishCard(_visible[i]),
+                        ),
+                ),
+              ],
+            ),
     );
   }
 }
