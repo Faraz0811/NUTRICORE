@@ -1,436 +1,313 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-
-// Your Recipe Builder screen lives in add_dish.dart
-import 'add_dish.dart' show AddDishIngredientPage;
+import 'recipe_builder.dart';
 
 class AddDishPage extends StatefulWidget {
   const AddDishPage({Key? key, this.dishId}) : super(key: key);
-  final String? dishId; // null = create, non-null = edit
+  final String? dishId;
 
   @override
   State<AddDishPage> createState() => _AddDishPageState();
 }
 
 class _AddDishPageState extends State<AddDishPage> {
-  final _formKey = GlobalKey<FormState>();
-  final _nameCtrl = TextEditingController();
-  final _servingsCtrl = TextEditingController(text: '1');
-  final _customCuisineCtrl = TextEditingController();
+  final _sb = Supabase.instance.client;
 
-  final _client = Supabase.instance.client;
+  final _name = TextEditingController();
+  final _servCtrl = TextEditingController(text: '1');
+
+  // selections
+  final Set<String> _meals = {}; // breakfast/lunch/dinner/snack
+  final Set<String> _cuisines = {}; // predefined + custom
+  final _customCuisine = TextEditingController();
 
   bool _loading = false;
-  bool _saving = false;
-  String? _nameErr;
 
-  // Tag state
-  static const List<String> _mealOptions = [
-    'Breakfast',
-    'Lunch',
-    'Dinner',
-    'Snack',
-  ];
-  static const List<String> _cuisineSuggestions = [
-    'Continental',
-    'Italian',
-    'Chinese',
-    'Thai',
-    'Mexican',
-    'Middle Eastern',
-    'Indian',
-    'Pakistani',
-    'BBQ',
-    'Vegan',
-    'Dessert',
-    'Beverage',
-  ];
-  final Set<String> _mealTypes = {};
-  final Set<String> _cuisines = {};
+  static const _mealOptions = ['breakfast', 'lunch', 'dinner', 'snack'];
 
-  // Ingredient preview (read‑only)
-  List<Map<String, dynamic>> _ingredientsPreview = [];
+  static const _cuisineOptions = [
+    'continental',
+    'fast food',
+    'chinese',
+    'thai',
+    'mexican',
+    'indian',
+    'pakistani',
+    'middle eastern',
+    'bbq',
+    'vegan',
+    'dessert',
+    'beverage',
+  ];
 
   @override
   void initState() {
     super.initState();
-    if (widget.dishId != null) _loadDish();
+    if (widget.dishId != null) {
+      _loadDish(widget.dishId!);
+    }
   }
 
   @override
   void dispose() {
-    _nameCtrl.dispose();
-    _servingsCtrl.dispose();
-    _customCuisineCtrl.dispose();
+    _name.dispose();
+    _servCtrl.dispose();
+    _customCuisine.dispose();
     super.dispose();
   }
 
-  Future<void> _loadDish() async {
+  Future<void> _loadDish(String id) async {
     setState(() => _loading = true);
     try {
-      final row = await _client
+      final rows = await _sb
           .from('dishes_new')
-          .select('id, name, total_servings, meal_types, cuisine_tags')
-          .eq('id', widget.dishId)
-          .single();
+          .select('name,total_servings,meal_types,cuisine_tags')
+          .eq('id', id)
+          .limit(1);
 
-      _nameCtrl.text = (row['name'] ?? '').toString();
-      _servingsCtrl.text = (row['total_servings'] ?? 1).toString();
+      if (rows is List && rows.isNotEmpty) {
+        final r = rows.first as Map<String, dynamic>;
+        _name.text = (r['name'] ?? '').toString();
+        _servCtrl.text = ((r['total_servings'] ?? 1) as int).toString();
 
-      _mealTypes
-        ..clear()
-        ..addAll(List<String>.from(row['meal_types'] ?? const []));
+        final meals = _asList(r['meal_types']);
+        final cuisines = _asList(r['cuisine_tags']);
 
-      _cuisines
-        ..clear()
-        ..addAll(List<String>.from(row['cuisine_tags'] ?? const []));
-
-      await _loadIngredientsPreview();
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Failed to load dish: $e')));
+        _meals
+          ..clear()
+          ..addAll(meals.map((e) => e.toLowerCase()));
+        _cuisines
+          ..clear()
+          ..addAll(cuisines.map((e) => e.toLowerCase()));
+      }
+    } catch (_) {
+      // ignore and let user edit
     } finally {
       if (mounted) setState(() => _loading = false);
     }
   }
 
-  Future<void> _loadIngredientsPreview() async {
-    if (widget.dishId == null) return;
-    final rec = await _client
-        .from('dishes_recipe')
-        .select(
-          'ingredient_id, quantity_required, ingredients_uuid(ingredient_name, unit)',
-        )
-        .eq('dish_id', widget.dishId);
-
-    final items = List<Map<String, dynamic>>.from(rec);
-    setState(() => _ingredientsPreview = items);
-  }
-
-  void _toggleMeal(String m) {
-    setState(() {
-      if (_mealTypes.contains(m)) {
-        _mealTypes.remove(m);
-      } else {
-        _mealTypes.add(m);
-      }
-    });
-  }
-
-  void _toggleCuisine(String c) {
-    setState(() {
-      if (_cuisines.contains(c)) {
-        _cuisines.remove(c);
-      } else {
-        _cuisines.add(c);
-      }
-    });
-  }
-
-  Future<void> _checkDuplicateName() async {
-    final name = _nameCtrl.text.trim();
-    if (name.isEmpty) {
-      setState(() => _nameErr = 'Dish name is required');
-      return;
-    }
-
-    // Duplicate check only for CREATE to keep things simple/stable with v1 client
-    if (widget.dishId == null) {
-      final existing = await _client
-          .from('dishes_new')
-          .select('id')
-          .eq('name', name);
-      setState(() {
-        _nameErr = (existing is List && existing.isNotEmpty)
-            ? 'A dish with this name already exists'
-            : null;
-      });
-    } else {
-      setState(() => _nameErr = null);
-    }
-  }
-
-  void _bumpServings(int delta) {
-    final cur = int.tryParse(_servingsCtrl.text.trim()) ?? 1;
-    final next = (cur + delta).clamp(1, 9999);
-    setState(() => _servingsCtrl.text = next.toString());
+  static List<String> _asList(dynamic v) {
+    if (v == null) return const [];
+    if (v is List) return v.map((e) => e.toString()).toList();
+    final s = v.toString().replaceAll(RegExp(r'^\{|\}$'), '');
+    if (s.trim().isEmpty) return const [];
+    return s.split(',').map((e) => e.trim().replaceAll('"', '')).toList();
   }
 
   Future<void> _save() async {
-    if (_saving) return;
-    if (!_formKey.currentState!.validate()) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Please fix the highlighted fields')),
-      );
+    final name = _name.text.trim();
+    final serv = int.tryParse(_servCtrl.text.trim()) ?? 1;
+
+    // merge meals + cuisines (+ optional one-off)
+    final custom = _customCuisine.text.trim().toLowerCase();
+    final tags = <String>{..._meals, ..._cuisines};
+    if (custom.isNotEmpty) tags.add(custom);
+
+    if (name.isEmpty) {
+      _snack('Dish name is required');
       return;
     }
 
-    final name = _nameCtrl.text.trim();
-    final servings = int.parse(_servingsCtrl.text.trim());
-
-    setState(() => _saving = true);
+    setState(() => _loading = true);
     try {
       if (widget.dishId == null) {
-        // CREATE
-        final inserted = await _client
+        // insert new
+        final inserted = await _sb
             .from('dishes_new')
             .insert({
               'name': name,
-              'total_servings': servings,
-              'meal_types': _mealTypes.toList(),
-              'cuisine_tags': _cuisines.toList(),
+              'total_servings': serv,
+              'meal_types': tags.toList(),
+              'cuisine_tags': tags.toList(), // mirror for now
             })
             .select('id')
-            .single();
+            .limit(1);
 
+        final id = (inserted as List).first['id'].toString();
         if (!mounted) return;
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Created "$name"')));
-        Navigator.pop(context, inserted['id'] as String);
+        _snack('Dish saved');
+        // jump to Recipe Builder for ingredients/tweaks
+        await Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => RecipeBuilderPage(initialDishId: id),
+          ),
+        );
+        if (mounted) Navigator.of(context).pop(true);
       } else {
-        // UPDATE
-        await _client
+        // update existing
+        await _sb
             .from('dishes_new')
             .update({
               'name': name,
-              'total_servings': servings,
-              'meal_types': _mealTypes.toList(),
-              'cuisine_tags': _cuisines.toList(),
+              'total_servings': serv,
+              'meal_types': tags.toList(),
+              'cuisine_tags': tags.toList(), // mirror for now
             })
-            .eq('id', widget.dishId);
-
+            .eq('id', widget.dishId!);
         if (!mounted) return;
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('Details saved')));
+        _snack('Dish updated');
+        Navigator.of(context).pop(true);
       }
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Save failed: $e')));
-      }
+      if (mounted) _snack('Save failed: $e');
     } finally {
-      if (mounted) setState(() => _saving = false);
+      if (mounted) setState(() => _loading = false);
     }
+  }
+
+  void _snack(String msg) {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-
     return Scaffold(
       appBar: AppBar(
         title: Text(widget.dishId == null ? 'Add Dish' : 'Edit Dish'),
       ),
-      floatingActionButton: SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
+      floatingActionButton: _loading
+          ? null
+          : Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                FloatingActionButton.extended(
+                  heroTag: 'save',
+                  onPressed: _save,
+                  icon: const Icon(Icons.save),
+                  label: const Text('Save'),
+                ),
+                const SizedBox(height: 12),
+                if (widget.dishId != null)
+                  FloatingActionButton.extended(
+                    heroTag: 'manage',
+                    onPressed: () async {
+                      await Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) =>
+                              RecipeBuilderPage(initialDishId: widget.dishId),
+                        ),
+                      );
+                    },
+                    icon: const Icon(Icons.list_alt),
+                    label: const Text('Manage ingredients'),
+                  ),
+              ],
+            ),
+      body: AbsorbPointer(
+        absorbing: _loading,
+        child: ListView(
+          padding: const EdgeInsets.all(16),
           children: [
-            FloatingActionButton.extended(
-              heroTag: 'save-dish',
-              onPressed: _saving ? null : _save,
-              icon: _saving
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.save),
-              label: Text(_saving ? 'Saving…' : 'Save'),
+            TextField(
+              controller: _name,
+              decoration: const InputDecoration(
+                labelText: 'Dish name',
+                border: OutlineInputBorder(),
+              ),
             ),
             const SizedBox(height: 12),
-            FloatingActionButton.extended(
-              heroTag: 'manage-ingredients',
-              onPressed: () async {
-                await Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder: (_) => const AddDishIngredientPage(),
-                  ),
-                );
-                // If ingredients changed, reflect in preview after returning
-                await _loadIngredientsPreview();
-              },
-              icon: const Icon(Icons.assignment),
-              label: const Text('Manage ingredients'),
+            TextField(
+              controller: _servCtrl,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(
+                labelText: 'Default servings',
+                border: OutlineInputBorder(),
+              ),
             ),
+            const SizedBox(height: 20),
+
+            // Meal types
+            Text('Meal types', style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: -8,
+              children: _mealOptions
+                  .map(
+                    (m) => FilterChip(
+                      label: Text(_cap(m)),
+                      selected: _meals.contains(m),
+                      onSelected: (sel) {
+                        setState(() {
+                          if (sel) {
+                            _meals.add(m);
+                          } else {
+                            _meals.remove(m);
+                          }
+                        });
+                      },
+                    ),
+                  )
+                  .toList(),
+            ),
+            const SizedBox(height: 20),
+
+            // Cuisines (we will store together with meals)
+            Text(
+              'Cuisine tags (stored with meal types)',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: -8,
+              children: _cuisineOptions
+                  .map(
+                    (c) => FilterChip(
+                      label: Text(_cap(c)),
+                      selected: _cuisines.contains(c),
+                      onSelected: (sel) {
+                        setState(() {
+                          if (sel) {
+                            _cuisines.add(c);
+                          } else {
+                            _cuisines.remove(c);
+                          }
+                        });
+                      },
+                    ),
+                  )
+                  .toList(),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _customCuisine,
+                    decoration: const InputDecoration(
+                      labelText: 'Add a custom cuisine',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                IconButton(
+                  tooltip: 'Add',
+                  onPressed: () {
+                    final v = _customCuisine.text.trim().toLowerCase();
+                    if (v.isNotEmpty) {
+                      setState(() {
+                        _cuisines.add(v);
+                        _customCuisine.clear();
+                      });
+                    }
+                  },
+                  icon: const Icon(Icons.add),
+                ),
+              ],
+            ),
+            const SizedBox(height: 80),
           ],
         ),
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : Padding(
-              padding: const EdgeInsets.all(16),
-              child: Form(
-                key: _formKey,
-                autovalidateMode: AutovalidateMode.onUserInteraction,
-                child: ListView(
-                  children: [
-                    TextFormField(
-                      controller: _nameCtrl,
-                      decoration: InputDecoration(
-                        labelText: 'Dish name',
-                        border: const OutlineInputBorder(),
-                        errorText: _nameErr,
-                        suffixIcon: IconButton(
-                          tooltip: 'Check name',
-                          icon: const Icon(Icons.search),
-                          onPressed: _checkDuplicateName,
-                        ),
-                      ),
-                      validator: (v) {
-                        final t = (v ?? '').trim();
-                        if (t.isEmpty) return 'Dish name is required';
-                        if (t.length < 2) return 'Name is too short';
-                        return null;
-                      },
-                    ),
-                    const SizedBox(height: 12),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextFormField(
-                            controller: _servingsCtrl,
-                            decoration: const InputDecoration(
-                              labelText: 'Default servings',
-                              border: OutlineInputBorder(),
-                            ),
-                            keyboardType: TextInputType.number,
-                            inputFormatters: [
-                              FilteringTextInputFormatter.digitsOnly,
-                            ],
-                            validator: (v) {
-                              final n = int.tryParse((v ?? '').trim());
-                              if (n == null || n <= 0)
-                                return 'Enter a positive number';
-                              return null;
-                            },
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Column(
-                          children: [
-                            IconButton(
-                              tooltip: 'Increase',
-                              icon: const Icon(Icons.add_circle_outline),
-                              onPressed: () => _bumpServings(1),
-                            ),
-                            IconButton(
-                              tooltip: 'Decrease',
-                              icon: const Icon(Icons.remove_circle_outline),
-                              onPressed: () => _bumpServings(-1),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 20),
-
-                    Text('Meal types', style: theme.textTheme.titleMedium),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: _mealOptions.map((m) {
-                        final sel = _mealTypes.contains(m);
-                        return FilterChip(
-                          label: Text(m),
-                          selected: sel,
-                          onSelected: (_) => _toggleMeal(m),
-                        );
-                      }).toList(),
-                    ),
-
-                    const SizedBox(height: 20),
-                    Text('Cuisine tags', style: theme.textTheme.titleMedium),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        ..._cuisineSuggestions.map(
-                          (c) => FilterChip(
-                            label: Text(c),
-                            selected: _cuisines.contains(c),
-                            onSelected: (_) => _toggleCuisine(c),
-                          ),
-                        ),
-                        if (_cuisines.isNotEmpty) ...[const SizedBox(width: 8)],
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: _customCuisineCtrl,
-                            decoration: const InputDecoration(
-                              labelText: 'Add a custom cuisine',
-                              border: OutlineInputBorder(),
-                            ),
-                            onSubmitted: (_) {
-                              final t = _customCuisineCtrl.text.trim();
-                              if (t.isEmpty) return;
-                              _toggleCuisine(t);
-                              _customCuisineCtrl.clear();
-                            },
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        IconButton(
-                          tooltip: 'Add',
-                          icon: const Icon(Icons.add),
-                          onPressed: () {
-                            final t = _customCuisineCtrl.text.trim();
-                            if (t.isEmpty) return;
-                            _toggleCuisine(t);
-                            _customCuisineCtrl.clear();
-                          },
-                        ),
-                      ],
-                    ),
-
-                    const SizedBox(height: 24),
-                    Text(
-                      'Current ingredients',
-                      style: theme.textTheme.titleMedium,
-                    ),
-                    const SizedBox(height: 8),
-                    if (widget.dishId == null)
-                      const Text(
-                        'Create and save the dish first, then add ingredients.',
-                      )
-                    else if (_ingredientsPreview.isEmpty)
-                      const Text('No ingredients yet.')
-                    else
-                      Column(
-                        children: _ingredientsPreview.map((it) {
-                          final ing =
-                              (it['ingredients_uuid'] ?? {})
-                                  as Map<String, dynamic>;
-                          final name = (ing['ingredient_name'] ?? '')
-                              .toString();
-                          final unit = (ing['unit'] ?? '').toString();
-                          final qty = (it['quantity_required'] ?? '')
-                              .toString();
-                          final trailing = unit.isEmpty ? qty : '$qty $unit';
-                          return ListTile(
-                            dense: true,
-                            title: Text(name),
-                            trailing: Text(trailing),
-                          );
-                        }).toList(),
-                      ),
-
-                    const SizedBox(height: 100), // space above FAB column
-                  ],
-                ),
-              ),
-            ),
     );
+  }
+
+  static String _cap(String s) {
+    if (s.isEmpty) return s;
+    final x = s.toLowerCase();
+    return x[0].toUpperCase() + x.substring(1);
   }
 }
