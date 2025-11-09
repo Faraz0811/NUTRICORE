@@ -1,29 +1,10 @@
-import 'dart:math';
 import 'package:flutter/material.dart';
+import 'package:flutter_typeahead/flutter_typeahead.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-
-class _DishRow {
-  final String id;
-  final String name;
-  final int servings;
-  _DishRow(this.id, this.name, this.servings);
-}
-
-class _IngRow {
-  final String id;
-  final String name;
-  final double? qty;
-  _IngRow({required this.id, required this.name, this.qty});
-}
-
-class _CatalogIng {
-  final String id;
-  final String name;
-  _CatalogIng(this.id, this.name);
-}
+import 'package:nutricore1/utils/unit_converter.dart';
 
 class RecipeBuilderPage extends StatefulWidget {
-  final String? initialDishId; // pre-select when coming from Dishes page
+  final String? initialDishId;
   const RecipeBuilderPage({Key? key, this.initialDishId}) : super(key: key);
 
   @override
@@ -33,548 +14,562 @@ class RecipeBuilderPage extends StatefulWidget {
 class _RecipeBuilderPageState extends State<RecipeBuilderPage> {
   final _client = Supabase.instance.client;
 
-  // dishes picker
-  final _dishSearchCtrl = TextEditingController();
-  List<_DishRow> _dishes = [];
-  _DishRow? _selectedDish;
-  bool _loadingDishes = true;
-  String? _loadError;
+  String? _dishId;
+  String _dishName = '';
+  int _servings = 1;
+  final int _baseServings = 1; // baseline per serving
 
-  // tags
-  final List<String> _mealOptions = const [
+  final List<String> _mealTypeChoices = const [
     'breakfast',
     'lunch',
     'dinner',
     'snack',
   ];
-  List<String> _selectedMeals = [];
-  List<String> _cuisines = [];
-  final _cuisineCtrl = TextEditingController();
+  final List<String> _cuisineChoices = const [
+    'desi',
+    'continental',
+    'fast food',
+    'chinese',
+    'thai',
+    'mexican',
+    'middle eastern',
+    'indian',
+    'pakistani',
+    'italian',
+    'vegan',
+    'dessert',
+    'beverage',
+  ];
 
-  // current ingredients for dish
-  List<_IngRow> _dishIngs = [];
+  final Set<String> _selectedTags = {};
+  final List<_DishIngredient> _dishIngs = [];
 
-  // add ingredient controls
-  List<_CatalogIng> _catalog = [];
-  final _ingSearchCtrl = TextEditingController();
-  _CatalogIng? _pickedIng;
-  final _qtyCtrl = TextEditingController();
-
-  bool _savingTags = false;
-  bool _upsertingIng = false;
+  final TextEditingController _ingSearch = TextEditingController();
+  final TextEditingController _qtyCtrl = TextEditingController();
+  final TextEditingController _servingsCtrl = TextEditingController(text: '1');
+  final FocusNode _qtyFocus = FocusNode();
+  String? _selectedIngId;
 
   @override
   void initState() {
     super.initState();
-    _loadAll();
+    if (widget.initialDishId != null) {
+      _selectDish(widget.initialDishId!);
+    }
   }
 
   @override
   void dispose() {
-    _dishSearchCtrl.dispose();
-    _cuisineCtrl.dispose();
-    _ingSearchCtrl.dispose();
+    _ingSearch.dispose();
     _qtyCtrl.dispose();
+    _qtyFocus.dispose();
+    _servingsCtrl.dispose();
     super.dispose();
   }
 
-  Future<void> _loadAll() async {
-    setState(() {
-      _loadingDishes = true;
-      _loadError = null;
-    });
+  // --------------------------------------------------------
+  // LOAD DISH + INGREDIENTS
+  // --------------------------------------------------------
+
+  Future<void> _selectDish(String id) async {
+    try {
+      final dish = await _client
+          .from('dishes_new')
+          .select('id,name,total_servings,meal_types,cuisine_tags')
+          .eq('id', id)
+          .single();
+
+      setState(() {
+        _dishId = dish['id'] as String;
+        _dishName = (dish['name'] ?? '') as String;
+        _servings = (dish['total_servings'] ?? 1) as int;
+        _servingsCtrl.text = _servings.toString();
+        _selectedTags
+          ..clear()
+          ..addAll(List<String>.from(dish['meal_types'] ?? []))
+          ..addAll(List<String>.from(dish['cuisine_tags'] ?? []));
+      });
+
+      await _loadDishIngredients();
+    } catch (e) {
+      _toast('Failed to load dish: $e');
+    }
+  }
+
+  Future<void> _loadDishIngredients() async {
+    if (_dishId == null) return;
+    try {
+      final rows = await _client
+          .from('dishes_recipe')
+          .select('quantity,ingredients_uuid(uuid,ingredient_name)')
+          .eq('dish_id', _dishId)
+          .order(
+            'ingredient_name',
+            ascending: true,
+            foreignTable: 'ingredients_uuid',
+          );
+
+      final list = <_DishIngredient>[];
+      for (final r in rows) {
+        final i = r['ingredients_uuid'] as Map<String, dynamic>;
+        list.add(
+          _DishIngredient(
+            ingredientId: i['uuid'] as String,
+            name: (i['ingredient_name'] ?? '-') as String,
+            qty: (r['quantity'] ?? 0).toDouble(),
+          ),
+        );
+      }
+      setState(() {
+        _dishIngs
+          ..clear()
+          ..addAll(list);
+      });
+    } catch (e) {
+      _toast('Failed to load ingredients: $e');
+    }
+  }
+
+  // --------------------------------------------------------
+  // ADD / UPDATE INGREDIENT
+  // --------------------------------------------------------
+
+  Future<void> _saveIngredient({bool editing = false}) async {
+    if (_dishId == null) {
+      _toast('Please select a dish first.');
+      return;
+    }
+
+    final name = _ingSearch.text.trim();
+    final qtyInput = double.tryParse(_qtyCtrl.text.trim().replaceAll(',', '.'));
+    if (name.isEmpty || qtyInput == null || qtyInput <= 0) {
+      _toast('Enter ingredient name and quantity.');
+      return;
+    }
 
     try {
-      // dishes
-      final rows = await _client
-          .from('dishes_new')
-          .select('id, name, total_servings')
-          .order('name');
-      _dishes = List<Map<String, dynamic>>.from(rows)
-          .map(
-            (r) => _DishRow(
-              r['id'] as String,
-              (r['name'] as String?)?.trim() ?? '—',
-              (r['total_servings'] as num?)?.toInt() ?? 1,
-            ),
-          )
-          .toList();
-
-      // ingredient catalog (for the add section); fetch once
-      final ingRows = await _client
-          .from('ingredients_uuid')
-          .select('id, ingredient_name')
-          .order('ingredient_name');
-      _catalog = List<Map<String, dynamic>>.from(ingRows)
-          .map(
-            (r) => _CatalogIng(
-              r['id'] as String,
-              (r['ingredient_name'] as String?)?.trim() ?? '—',
-            ),
-          )
-          .toList();
-
-      // preselect if provided
-      if (widget.initialDishId != null) {
-        final hit = _dishes.firstWhere(
-          (d) => d.id == widget.initialDishId,
-          orElse: () => _dishes.isEmpty
-              ? _DishRow('', '', 1)
-              : _dishes.first, // harmless fallback
-        );
-        if (hit.id.isNotEmpty) {
-          _setSelectedDish(hit);
+      String? ingId = _selectedIngId;
+      if (ingId == null) {
+        // ✅ Search in v_ingredients_full
+        final match = await _client
+            .from('v_ingredients_full')
+            .select('id, ingredient_name')
+            .ilike('ingredient_name', '%$name%')
+            .order('ingredient_name')
+            .limit(1);
+        if (match.isEmpty) {
+          _toast('No ingredient found named "$name"');
+          return;
         }
+        ingId = match.first['id'] as String;
       }
-      setState(() => _loadingDishes = false);
+
+      // Convert to grams for consistent storage
+      final unit = 'g';
+      final grams = await toGrams(
+        unit: unit,
+        qty: qtyInput,
+        ingredientId: ingId,
+        sb: Supabase.instance.client,
+      );
+
+      // Store per-serving quantity
+      final perServing = grams / _servings;
+
+      await _client.from('dishes_recipe').upsert({
+        'dish_id': _dishId,
+        'ingredient_id': ingId,
+        'quantity': perServing,
+      }, onConflict: 'dish_id,ingredient_id');
+
+      _selectedIngId = null;
+      _ingSearch.clear();
+      _qtyCtrl.clear();
+      await _loadDishIngredients();
+      _toast(editing ? 'Ingredient updated' : 'Added to dish');
     } catch (e) {
-      setState(() {
-        _loadError = e.toString();
-        _loadingDishes = false;
-      });
+      _toast('Save failed: $e');
     }
   }
 
-  String _dishLabel(_DishRow d) => '${d.name} (${max(d.servings, 1)} servings)';
+  // --------------------------------------------------------
+  // DELETE INGREDIENT
+  // --------------------------------------------------------
 
-  Future<void> _setSelectedDish(_DishRow d) async {
-    _selectedDish = d;
-    _dishSearchCtrl.text = _dishLabel(d);
-    await _hydrateDishData(d.id);
-    if (mounted) setState(() {});
-  }
-
-  Future<void> _hydrateDishData(String dishId) async {
-    // tags
-    final tagRow = await _client
-        .from('dishes_new')
-        .select('meal_types, cuisine_tags')
-        .filter('id', 'eq', dishId)
-        .maybeSingle();
-
-    final mt = (tagRow?['meal_types'] as List?) ?? const [];
-    final ct = (tagRow?['cuisine_tags'] as List?) ?? const [];
-    _selectedMeals = mt
-        .whereType<String>()
-        .map((s) => s.trim().toLowerCase())
-        .toList();
-    _cuisines = ct.whereType<String>().map((s) => s.trim()).toList();
-
-    // current ingredients
-    final rec = await _client
-        .from('dishes_recipe')
-        .select('ingredient_id, quantity')
-        .filter('dish_id', 'eq', dishId);
-
-    final ids = List<Map<String, dynamic>>.from(
-      rec,
-    ).map((e) => e['ingredient_id'] as String?).whereType<String>().toList();
-
-    Map<String, String> names = {};
-    if (ids.isNotEmpty) {
-      final ingRows = await _client
-          .from('ingredients_uuid')
-          .select('id, ingredient_name')
-          .in_('id', ids);
-      for (final r in List<Map<String, dynamic>>.from(ingRows)) {
-        names[r['id'] as String] =
-            (r['ingredient_name'] as String?)?.trim() ?? '';
-      }
+  Future<void> _deleteIngredient(String ingredientId) async {
+    if (_dishId == null) return;
+    try {
+      await _client
+          .from('dishes_recipe')
+          .delete()
+          .eq('dish_id', _dishId)
+          .eq('ingredient_id', ingredientId);
+      await _loadDishIngredients();
+    } catch (e) {
+      _toast('Delete failed: $e');
     }
-
-    _dishIngs = List<Map<String, dynamic>>.from(rec)
-        .map((r) {
-          final id = r['ingredient_id'] as String? ?? '';
-          final qty = (r['quantity'] as num?)?.toDouble();
-          return _IngRow(id: id, name: names[id] ?? '', qty: qty);
-        })
-        .where((x) => x.name.isNotEmpty)
-        .toList();
   }
+
+  // --------------------------------------------------------
+  // UI BUILD
+  // --------------------------------------------------------
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Recipe Builder'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.restaurant_menu),
+            tooltip: 'Select Dish',
+            onPressed: _openDishSelector,
+          ),
+        ],
+      ),
+      body: Padding(
+        padding: const EdgeInsets.all(16),
+        child: ListView(
+          children: [
+            _dishId == null
+                ? const Text('No dish selected')
+                : Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Dish: $_dishName',
+                          style: const TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                      SizedBox(
+                        width: 120,
+                        child: TextField(
+                          controller: _servingsCtrl,
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(
+                            labelText: 'Servings',
+                            isDense: true,
+                          ),
+                          onSubmitted: (_) => _adjustServings(),
+                        ),
+                      ),
+                    ],
+                  ),
+            const SizedBox(height: 12),
+            _tagsSection(),
+            const SizedBox(height: 12),
+            _currentIngredients(),
+            const SizedBox(height: 16),
+            _addIngredientSection(),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // --------------------------------------------------------
+  // SCALING
+  // --------------------------------------------------------
+
+  Future<void> _adjustServings() async {
+    final newServ = int.tryParse(_servingsCtrl.text) ?? 1;
+    if (newServ <= 0 || newServ == _servings) return;
+    setState(() => _servings = newServ);
+    _toast('Scaled to $newServ servings');
+  }
+
+  double _scaledQty(double perServingQty) =>
+      perServingQty * _servings / _baseServings;
+
+  // --------------------------------------------------------
+  // DISH SELECTOR
+  // --------------------------------------------------------
+
+  Future<void> _openDishSelector() async {
+    try {
+      final dishes = await _client
+          .from('dishes_new')
+          .select('id,name')
+          .order('name');
+      if (!mounted) return;
+      showDialog(
+        context: context,
+        builder: (ctx) {
+          List<Map<String, dynamic>> filtered = List.from(dishes);
+          final searchCtrl = TextEditingController();
+
+          void filterList(String query) {
+            setState(() {
+              filtered = dishes
+                  .where(
+                    (d) => d['name'].toString().toLowerCase().contains(
+                      query.toLowerCase(),
+                    ),
+                  )
+                  .toList();
+            });
+          }
+
+          return StatefulBuilder(
+            builder: (context, setState) => AlertDialog(
+              title: const Text('Select Dish'),
+              content: SizedBox(
+                width: 300,
+                height: 450,
+                child: Column(
+                  children: [
+                    TextField(
+                      controller: searchCtrl,
+                      decoration: const InputDecoration(
+                        prefixIcon: Icon(Icons.search),
+                        hintText: 'Search dish...',
+                        isDense: true,
+                      ),
+                      onChanged: filterList,
+                    ),
+                    const SizedBox(height: 8),
+                    Expanded(
+                      child: ListView(
+                        children: [
+                          for (final dish in filtered)
+                            ListTile(
+                              title: Text(dish['name']),
+                              onTap: () {
+                                Navigator.pop(ctx);
+                                _selectDish(dish['id']);
+                              },
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      );
+    } catch (e) {
+      _toast('Failed to load dishes: $e');
+    }
+  }
+
+  // --------------------------------------------------------
+  // TAGS
+  // --------------------------------------------------------
+
+  Widget _tagsSection() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('Meal types'),
+        Wrap(
+          spacing: 8,
+          children: _mealTypeChoices.map((t) {
+            return FilterChip(
+              label: Text(t[0].toUpperCase() + t.substring(1)),
+              selected: _selectedTags.contains(t),
+              onSelected: (v) => setState(() {
+                v ? _selectedTags.add(t) : _selectedTags.remove(t);
+              }),
+            );
+          }).toList(),
+        ),
+        const SizedBox(height: 10),
+        const Text('Cuisine tags'),
+        Wrap(
+          spacing: 8,
+          children: _cuisineChoices.map((t) {
+            return FilterChip(
+              label: Text(t[0].toUpperCase() + t.substring(1)),
+              selected: _selectedTags.contains(t),
+              onSelected: (v) => setState(() {
+                v ? _selectedTags.add(t) : _selectedTags.remove(t);
+              }),
+            );
+          }).toList(),
+        ),
+        const SizedBox(height: 10),
+        ElevatedButton.icon(
+          icon: const Icon(Icons.save),
+          label: const Text('Save tags'),
+          onPressed: _saveTags,
+        ),
+      ],
+    );
+  }
+
+  // --------------------------------------------------------
+  // CURRENT INGREDIENTS
+  // --------------------------------------------------------
+
+  Widget _currentIngredients() {
+    if (_dishIngs.isEmpty) {
+      return const Text('No ingredients yet.');
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('Current ingredients', style: TextStyle(fontSize: 16)),
+        const SizedBox(height: 8),
+        ..._dishIngs.map(
+          (di) => Card(
+            child: ListTile(
+              title: Text(di.name),
+              subtitle: Text(
+                'Qty: ${_scaledQty(di.qty).toStringAsFixed(2)} g (per $_servings servings)',
+              ),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    icon: const Icon(Icons.edit, color: Colors.blue),
+                    onPressed: () {
+                      setState(() {
+                        _ingSearch.text = di.name;
+                        _qtyCtrl.text = di.qty.toString();
+                        _selectedIngId = di.ingredientId;
+                      });
+                      FocusScope.of(context).requestFocus(_qtyFocus);
+                    },
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.delete, color: Colors.red),
+                    onPressed: () => _deleteIngredient(di.ingredientId),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  // --------------------------------------------------------
+  // ADD INGREDIENT FORM
+  // --------------------------------------------------------
+
+  Widget _addIngredientSection() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('Add / update ingredient'),
+        const SizedBox(height: 6),
+        TypeAheadField<_IngOption>(
+          controller: _ingSearch,
+          suggestionsCallback: (pattern) async {
+            final q = pattern.trim();
+            if (q.isEmpty) return const <_IngOption>[];
+            final rows = await _client
+                .from('v_ingredients_full')
+                .select('id, ingredient_name')
+                .ilike('ingredient_name', '%$q%')
+                .order('ingredient_name')
+                .limit(12);
+            return List<Map<String, dynamic>>.from(rows as List).map((r) {
+              return _IngOption(
+                r['id'] as String,
+                (r['ingredient_name'] ?? '') as String,
+              );
+            }).toList();
+          },
+          builder: (context, controller, focusNode) {
+            return TextField(
+              controller: controller,
+              focusNode: focusNode,
+              decoration: const InputDecoration(
+                border: OutlineInputBorder(),
+                prefixIcon: Icon(Icons.search),
+                hintText: 'Search ingredients…',
+              ),
+            );
+          },
+          itemBuilder: (context, opt) => ListTile(title: Text(opt.name)),
+          onSelected: (opt) {
+            setState(() {
+              _selectedIngId = opt.id;
+              _ingSearch.text = opt.name;
+            });
+            FocusScope.of(context).requestFocus(_qtyFocus);
+          },
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _qtyCtrl,
+          focusNode: _qtyFocus,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: const InputDecoration(
+            border: OutlineInputBorder(),
+            labelText: 'Quantity (grams)',
+            helperText: 'Use . or , for decimals (e.g. 2.5)',
+          ),
+          onSubmitted: (_) => _saveIngredient(),
+        ),
+        const SizedBox(height: 8),
+        Align(
+          alignment: Alignment.centerRight,
+          child: ElevatedButton.icon(
+            icon: const Icon(Icons.add),
+            label: const Text('Save to dish'),
+            onPressed: () => _saveIngredient(),
+          ),
+        ),
+      ],
+    );
+  }
+
+  // --------------------------------------------------------
+  // HELPERS
+  // --------------------------------------------------------
 
   Future<void> _saveTags() async {
-    if (_selectedDish == null) return;
-    setState(() => _savingTags = true);
+    if (_dishId == null) return;
     try {
-      final meals = _selectedMeals.map((s) => s.trim().toLowerCase()).toList();
-      final cuisines = _cuisines
-          .map((s) => s.trim())
-          .where((s) => s.isNotEmpty)
+      final meals = _selectedTags
+          .where((t) => _mealTypeChoices.contains(t))
+          .toList();
+      final cuisines = _selectedTags
+          .where((t) => !_mealTypeChoices.contains(t))
           .toList();
 
       await _client
           .from('dishes_new')
           .update({'meal_types': meals, 'cuisine_tags': cuisines})
-          .filter('id', 'eq', _selectedDish!.id);
-
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Saved meal types & cuisine tags')),
-      );
+          .eq('id', _dishId);
+      _toast('Tags saved');
+      await _selectDish(_dishId!);
     } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Save failed: $e')));
-    } finally {
-      if (mounted) setState(() => _savingTags = false);
+      _toast('Failed to save tags: $e');
     }
   }
 
-  Future<void> _addOrUpdateIngredient() async {
-    if (_selectedDish == null || _pickedIng == null) return;
-    final qty = double.tryParse(_qtyCtrl.text.replaceAll(',', '.'));
-    if (qty == null || qty <= 0) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Enter a valid quantity > 0')),
-      );
-      return;
-    }
-
-    setState(() => _upsertingIng = true);
-    try {
-      // upsert by composite key dish_id + ingredient_id
-      await _client.from('dishes_recipe').upsert([
-        {
-          'dish_id': _selectedDish!.id,
-          'ingredient_id': _pickedIng!.id,
-          'quantity': qty,
-        },
-      ], onConflict: 'dish_id,ingredient_id');
-
-      await _hydrateDishData(_selectedDish!.id);
-      if (!mounted) return;
-      _pickedIng = null;
-      _ingSearchCtrl.clear();
-      _qtyCtrl.clear();
-      setState(() {});
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Ingredient saved to dish')));
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Save ingredient failed: $e')));
-    } finally {
-      if (mounted) setState(() => _upsertingIng = false);
-    }
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
+}
 
-  Future<void> _removeIngredient(_IngRow row) async {
-    if (_selectedDish == null) return;
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (_) => AlertDialog(
-        title: const Text('Remove ingredient?'),
-        content: Text('Remove "${row.name}" from "${_selectedDish!.name}"?'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Remove'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true) return;
+// ------------------------------------------------------------------
+// MODELS
+// ------------------------------------------------------------------
 
-    try {
-      await _client
-          .from('dishes_recipe')
-          .delete()
-          .filter('dish_id', 'eq', _selectedDish!.id)
-          .filter('ingredient_id', 'eq', row.id);
+class _DishIngredient {
+  final String ingredientId;
+  final String name;
+  double qty;
+  _DishIngredient({
+    required this.ingredientId,
+    required this.name,
+    required this.qty,
+  });
+}
 
-      await _hydrateDishData(_selectedDish!.id);
-      if (mounted) setState(() {});
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Delete failed: $e')));
-    }
-  }
-
-  Iterable<_DishRow> _dishSuggestions(String q) {
-    final s = q.trim().toLowerCase();
-    if (s.isEmpty) return _dishes;
-    return _dishes.where((d) => d.name.toLowerCase().contains(s));
-  }
-
-  Iterable<_CatalogIng> _ingSuggestions(String q) {
-    final s = q.trim().toLowerCase();
-    if (s.isEmpty) return _catalog.take(50);
-    return _catalog.where((i) => i.name.toLowerCase().contains(s)).take(50);
-  }
-
-  String _cap(String s) => s.isEmpty ? s : s[0].toUpperCase() + s.substring(1);
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-
-    return Scaffold(
-      appBar: AppBar(title: const Text('Recipe Builder')),
-      body: _loadingDishes
-          ? const Center(child: CircularProgressIndicator())
-          : _loadError != null
-          ? Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      'Failed to load.\n$_loadError',
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: 12),
-                    ElevatedButton.icon(
-                      onPressed: _loadAll,
-                      icon: const Icon(Icons.refresh),
-                      label: const Text('Retry'),
-                    ),
-                  ],
-                ),
-              ),
-            )
-          : ListView(
-              padding: const EdgeInsets.all(16),
-              children: [
-                // Dish picker (type-ahead)
-                Text('Select dish', style: theme.textTheme.titleMedium),
-                const SizedBox(height: 8),
-                Autocomplete<_DishRow>(
-                  displayStringForOption: (d) => _dishLabel(d),
-                  initialValue: _selectedDish == null
-                      ? const TextEditingValue()
-                      : TextEditingValue(text: _dishLabel(_selectedDish!)),
-                  optionsBuilder: (t) => _dishSuggestions(t.text),
-                  fieldViewBuilder: (ctx, ctrl, focus, onFieldSubmitted) {
-                    // keep the controller synced so preselect stays visible
-                    _dishSearchCtrl.value = ctrl.value;
-                    return TextField(
-                      controller: ctrl,
-                      focusNode: focus,
-                      decoration: const InputDecoration(
-                        prefixIcon: Icon(Icons.search),
-                        hintText: 'Type to search dishes…',
-                        border: OutlineInputBorder(),
-                      ),
-                    );
-                  },
-                  onSelected: (d) => _setSelectedDish(d),
-                  optionsViewBuilder: (ctx, onSelected, options) => Material(
-                    elevation: 4,
-                    child: ListView.builder(
-                      padding: EdgeInsets.zero,
-                      shrinkWrap: true,
-                      itemCount: options.length,
-                      itemBuilder: (_, i) {
-                        final d = options.elementAt(i);
-                        return ListTile(
-                          title: Text(d.name),
-                          subtitle: Text('${d.servings} servings'),
-                          onTap: () => onSelected(d),
-                        );
-                      },
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 20),
-
-                if (_selectedDish == null)
-                  const Text(
-                    'Pick a dish to edit meal types & cuisine tags, and manage its ingredients.',
-                    style: TextStyle(color: Colors.black54),
-                  ),
-
-                if (_selectedDish != null) ...[
-                  // TAGS
-                  Text('Meal types', style: theme.textTheme.titleMedium),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 8,
-                    children: _mealOptions.map((m) {
-                      final sel = _selectedMeals.contains(m);
-                      return FilterChip(
-                        selected: sel,
-                        label: Text(_cap(m)),
-                        onSelected: (_) {
-                          setState(() {
-                            if (sel) {
-                              _selectedMeals.remove(m);
-                            } else {
-                              _selectedMeals.add(m);
-                            }
-                          });
-                        },
-                      );
-                    }).toList(),
-                  ),
-                  const SizedBox(height: 14),
-                  Text('Cuisine tags', style: theme.textTheme.titleMedium),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: -6,
-                    children: [
-                      for (final c in _cuisines)
-                        Chip(
-                          label: Text(c),
-                          onDeleted: () => setState(() => _cuisines.remove(c)),
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _cuisineCtrl,
-                          decoration: const InputDecoration(
-                            hintText: 'Add a custom cuisine',
-                            border: OutlineInputBorder(),
-                          ),
-                          onSubmitted: (_) {
-                            final v = _cuisineCtrl.text.trim();
-                            if (v.isEmpty) return;
-                            setState(() {
-                              if (!_cuisines.contains(v)) _cuisines.add(v);
-                              _cuisineCtrl.clear();
-                            });
-                          },
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      ElevatedButton(
-                        onPressed: () {
-                          final v = _cuisineCtrl.text.trim();
-                          if (v.isEmpty) return;
-                          setState(() {
-                            if (!_cuisines.contains(v)) _cuisines.add(v);
-                            _cuisineCtrl.clear();
-                          });
-                        },
-                        child: const Icon(Icons.add),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: ElevatedButton.icon(
-                      onPressed: _savingTags ? null : _saveTags,
-                      icon: const Icon(Icons.save),
-                      label: Text(_savingTags ? 'Saving…' : 'Save tags'),
-                    ),
-                  ),
-
-                  const Divider(height: 32),
-
-                  // INGREDIENTS
-                  Text(
-                    'Current ingredients',
-                    style: theme.textTheme.titleMedium,
-                  ),
-                  const SizedBox(height: 8),
-                  if (_dishIngs.isEmpty)
-                    const Text(
-                      'No ingredients yet.',
-                      style: TextStyle(color: Colors.black54),
-                    )
-                  else
-                    Column(
-                      children: _dishIngs.map((r) {
-                        return Card(
-                          child: ListTile(
-                            title: Text(r.name),
-                            subtitle: r.qty == null
-                                ? null
-                                : Text('Qty: ${r.qty}'),
-                            trailing: IconButton(
-                              icon: const Icon(Icons.delete, color: Colors.red),
-                              onPressed: () => _removeIngredient(r),
-                            ),
-                          ),
-                        );
-                      }).toList(),
-                    ),
-                  const SizedBox(height: 16),
-
-                  Text(
-                    'Add / update ingredient',
-                    style: theme.textTheme.titleMedium,
-                  ),
-                  const SizedBox(height: 8),
-                  Autocomplete<_CatalogIng>(
-                    displayStringForOption: (o) => o.name,
-                    optionsBuilder: (t) => _ingSuggestions(t.text),
-                    fieldViewBuilder: (ctx, ctrl, focus, onFieldSubmitted) {
-                      _ingSearchCtrl.value = ctrl.value;
-                      return TextField(
-                        controller: ctrl,
-                        focusNode: focus,
-                        decoration: const InputDecoration(
-                          prefixIcon: Icon(Icons.search),
-                          hintText: 'Search ingredients…',
-                          border: OutlineInputBorder(),
-                        ),
-                      );
-                    },
-                    onSelected: (o) {
-                      _pickedIng = o;
-                    },
-                    optionsViewBuilder: (ctx, onSelected, options) => Material(
-                      elevation: 4,
-                      child: ListView.builder(
-                        padding: EdgeInsets.zero,
-                        shrinkWrap: true,
-                        itemCount: options.length,
-                        itemBuilder: (_, i) {
-                          final o = options.elementAt(i);
-                          return ListTile(
-                            title: Text(o.name),
-                            onTap: () => onSelected(o),
-                          );
-                        },
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _qtyCtrl,
-                          keyboardType: const TextInputType.numberWithOptions(
-                            decimal: true,
-                          ),
-                          decoration: const InputDecoration(
-                            labelText: 'Quantity',
-                            helperText: 'Use . or , for decimals (e.g. 2.5)',
-                            border: OutlineInputBorder(),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      ElevatedButton.icon(
-                        onPressed: _upsertingIng
-                            ? null
-                            : _addOrUpdateIngredient,
-                        icon: const Icon(Icons.add),
-                        label: Text(_upsertingIng ? 'Saving…' : 'Save to dish'),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 24),
-                ],
-              ],
-            ),
-    );
-  }
+class _IngOption {
+  final String id;
+  final String name;
+  const _IngOption(this.id, this.name);
 }

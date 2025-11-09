@@ -10,31 +10,20 @@ class AddIngredientPage extends StatefulWidget {
 }
 
 class _AddIngredientPageState extends State<AddIngredientPage> {
-  final _formKey = GlobalKey<FormState>();
-  final _client = Supabase.instance.client;
+  final _sb = Supabase.instance.client;
 
-  final _nameCtrl = TextEditingController();
-  final _costCtrl = TextEditingController();
-  final _vendorMultiCtrl = TextEditingController(); // comma-separated list
-  String? _unit;
-  String? _storage;
-  String? _category;
-
-  // Filters
-  final _filterNameCtrl = TextEditingController();
-  final _filterVendorCtrl = TextEditingController(); // comma-separated
-  String? _filterCategory;
-  String? _filterStorage;
-
-  String? _editingId;
-
-  List<Map<String, dynamic>> _all = <Map<String, dynamic>>[];
-  List<Map<String, dynamic>> _filtered = <Map<String, dynamic>>[];
+  List<Map<String, dynamic>> _all = [];
+  List<Map<String, dynamic>> _filtered = [];
   bool _loading = true;
+  String? _error;
 
-  static const List<String> _units = ['g', 'kg', 'ml', 'ltr', 'L', 'pcs'];
-  static const List<String> _storageTypes = ['Dry', 'Fridge', 'Freezer'];
-  static const List<String> _categories = [
+  final _q = TextEditingController();
+  String? _cat;
+  String? _sto;
+
+  static const _units = ['g', 'kg', 'ml', 'ltr', 'L', 'pcs'];
+  static const _storageTypes = ['Dry', 'Fridge', 'Freezer'];
+  static const _categories = [
     'Fruits',
     'Vegetables',
     'Grains & Legumes',
@@ -50,190 +39,87 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
   @override
   void initState() {
     super.initState();
-    _loadAll();
-    _filterNameCtrl.addListener(_applyFilters);
-    _filterVendorCtrl.addListener(_applyFilters);
+    _q.addListener(_applyFilters);
+    _load();
   }
 
   @override
   void dispose() {
-    _nameCtrl.dispose();
-    _costCtrl.dispose();
-    _vendorMultiCtrl.dispose();
-    _filterNameCtrl.dispose();
-    _filterVendorCtrl.dispose();
+    _q.dispose();
     super.dispose();
   }
 
-  List<String> _parseTags(String raw) {
-    return raw
-        .split(RegExp(r'[,\n]'))
-        .map((s) => s.trim())
-        .where((s) => s.isNotEmpty)
-        .toSet()
-        .toList();
-  }
+  // ---------------- Load & Filter ----------------
 
-  Future<void> _loadAll() async {
-    setState(() => _loading = true);
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     try {
-      final resp = await _client
-          .from('ingredients_uuid')
-          .select() // vendor_ids will come through as List<dynamic> if present
+      final rows = await _sb
+          .from('v_ingredients_full')
+          .select(
+            'id, ingredient_name, unit, cost_per_unit, vendor_id, vendor_ids, storage_type, category, calories, protein_g, carbs_g, fat_g, fiber_g, sodium_mg, calcium_mg, iron_mg',
+          )
           .order('ingredient_name', ascending: true);
 
-      _all = List<Map<String, dynamic>>.from(resp);
+      _all = List<Map<String, dynamic>>.from(rows as List);
       _applyFilters();
     } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Load failed: $e')));
+      _error = 'Load failed: $e';
     } finally {
       if (mounted) setState(() => _loading = false);
     }
   }
 
   void _applyFilters() {
-    final q = _filterNameCtrl.text.trim().toLowerCase();
-    final cat = _filterCategory ?? '';
-    final sto = _filterStorage ?? '';
-    final vendorTokens = _parseTags(
-      _filterVendorCtrl.text.toLowerCase(),
-    ); // OR semantics
+    final q = _q.text.trim().toLowerCase();
+    final cat = (_cat ?? '').toLowerCase();
+    final sto = (_sto ?? '').toLowerCase();
 
-    _filtered = _all.where((row) {
-      final name = (row['ingredient_name'] ?? '').toString().toLowerCase();
-      if (q.isNotEmpty && !name.contains(q)) return false;
+    bool matches(Map<String, dynamic> r) {
+      final name = (r['ingredient_name'] ?? '').toString().toLowerCase();
 
-      if (cat.isNotEmpty && (row['category'] ?? '') != cat) return false;
-      if (sto.isNotEmpty && (row['storage_type'] ?? '') != sto) return false;
+      final vendors = <String>{
+        if ((r['vendor_id'] ?? '').toString().trim().isNotEmpty)
+          (r['vendor_id'] as String).toLowerCase(),
+        ...((r['vendor_ids'] is List)
+            ? (r['vendor_ids'] as List)
+                  .map((e) => e?.toString().toLowerCase())
+                  .whereType<String>()
+            : const Iterable<String>.empty()),
+      };
 
-      if (vendorTokens.isNotEmpty) {
-        // Build a lowercased vendor list from vendor_ids or fallback to vendor_id
-        final List<String> vendors = [];
-        final arr = row['vendor_ids'];
-        if (arr is List) {
-          for (final v in arr) {
-            final s = v?.toString().trim();
-            if (s != null && s.isNotEmpty) vendors.add(s.toLowerCase());
-          }
-        }
-        if (vendors.isEmpty) {
-          final single = (row['vendor_id'] ?? '').toString().trim();
-          if (single.isNotEmpty) vendors.add(single.toLowerCase());
-        }
-        // match ANY vendor token
-        final anyMatch = vendorTokens.any(
-          (tok) => vendors.any((v) => v.contains(tok)),
-        );
-        if (!anyMatch) return false;
-      }
+      final vTxt = vendors.join(', ');
+      final catOk =
+          cat.isEmpty || (r['category'] ?? '').toString().toLowerCase() == cat;
+      final stoOk =
+          sto.isEmpty ||
+          (r['storage_type'] ?? '').toString().toLowerCase() == sto;
 
-      return true;
-    }).toList();
+      final qOk =
+          q.isEmpty ||
+          name.contains(q) ||
+          vTxt.contains(q); // search by name/vendors
 
-    setState(() {});
-  }
-
-  Future<void> _save() async {
-    final name = _nameCtrl.text.trim();
-    final cost = double.tryParse(_costCtrl.text.trim());
-    final vendors = _parseTags(_vendorMultiCtrl.text); // keep original casing
-    if (name.isEmpty || _unit == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Please fill name and unit')),
-      );
-      return;
+      return catOk && stoOk && qOk;
     }
 
-    final data = {
-      'ingredient_name': name,
-      'unit': _unit,
-      'cost_per_unit': cost,
-      'vendor_ids': vendors.isEmpty ? null : vendors, // NEW: multi-vendor
-      'vendor_id': vendors.isEmpty
-          ? null
-          : vendors.first, // keep first for compatibility
-      'storage_type': _storage,
-      'category': _category,
-    };
-
-    try {
-      if (_editingId == null) {
-        await _client.from('ingredients_uuid').insert(data);
-        if (!mounted) return;
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('Added')));
-      } else {
-        await _client
-            .from('ingredients_uuid')
-            .update(data)
-            .eq('id', _editingId!)
-            .select();
-        if (!mounted) return;
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('Updated')));
-      }
-      _clearForm();
-      await _loadAll();
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Save failed: $e')));
-    }
+    _filtered = _all.where(matches).toList();
+    if (mounted) setState(() {});
   }
 
-  void _edit(Map<String, dynamic> row) {
-    _editingId = row['id']?.toString();
-    _nameCtrl.text = (row['ingredient_name'] ?? '').toString();
-    _unit = (row['unit'] ?? '').toString().isEmpty ? null : row['unit'];
-    _costCtrl.text = row['cost_per_unit']?.toString() ?? '';
-    _storage = (row['storage_type'] ?? '').toString().isEmpty
-        ? null
-        : row['storage_type'];
-    _category = (row['category'] ?? '').toString().isEmpty
-        ? null
-        : row['category'];
-
-    // Load vendors
-    String vendorsStr = '';
-    final arr = row['vendor_ids'];
-    if (arr is List) {
-      final list = arr
-          .map((e) => e?.toString())
-          .whereType<String>()
-          .where((s) => s.trim().isNotEmpty)
-          .toList();
-      if (list.isNotEmpty) vendorsStr = list.join(', ');
-    } else {
-      final v = (row['vendor_id'] ?? '').toString().trim();
-      if (v.isNotEmpty) vendorsStr = v;
-    }
-    _vendorMultiCtrl.text = vendorsStr;
-    setState(() {});
-  }
-
-  void _clearForm() {
-    _editingId = null;
-    _nameCtrl.clear();
-    _unit = null;
-    _costCtrl.clear();
-    _vendorMultiCtrl.clear();
-    _storage = null;
-    _category = null;
-    setState(() {});
-  }
+  // ---------------- Delete ----------------
 
   Future<void> _delete(String id) async {
     final ok = await showDialog<bool>(
       context: context,
       builder: (_) => AlertDialog(
-        title: const Text('Remove ingredient?'),
-        content: const Text('This will also remove it from any recipes.'),
+        title: const Text('Delete ingredient?'),
+        content: const Text(
+          'This will also remove it from any linked recipes.',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -248,8 +134,8 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
     );
     if (ok != true) return;
     try {
-      await _client.from('ingredients_uuid').delete().eq('id', id);
-      await _loadAll();
+      await _sb.from('v_ingredients_full').delete().eq('id', id);
+      await _load();
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
@@ -262,248 +148,220 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
     }
   }
 
+  // ---------------- UI ----------------
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Ingredients')),
-      body: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          children: [
-            // Filters
-            Container(
-              padding: const EdgeInsets.all(8),
-              decoration: BoxDecoration(
-                color: Colors.grey.shade100,
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Column(
-                children: [
-                  const Text(
-                    'Filter Ingredients',
-                    style: TextStyle(fontWeight: FontWeight.bold),
-                  ),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(
-                        flex: 2,
-                        child: TextField(
-                          controller: _filterNameCtrl,
-                          decoration: const InputDecoration(
-                            labelText: 'Search name',
-                            prefixIcon: Icon(Icons.search),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: DropdownButtonFormField<String>(
-                          value: _filterCategory,
-                          hint: const Text('Category'),
-                          items: _categories
-                              .map(
-                                (c) =>
-                                    DropdownMenuItem(value: c, child: Text(c)),
-                              )
-                              .toList(),
-                          onChanged: (v) {
-                            _filterCategory = v;
-                            _applyFilters();
-                          },
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: TextField(
-                          controller: _filterVendorCtrl,
-                          decoration: const InputDecoration(
-                            labelText: 'Vendor(s), comma‑separated',
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: DropdownButtonFormField<String>(
-                          value: _filterStorage,
-                          hint: const Text('Storage'),
-                          items: _storageTypes
-                              .map(
-                                (s) =>
-                                    DropdownMenuItem(value: s, child: Text(s)),
-                              )
-                              .toList(),
-                          onChanged: (v) {
-                            _filterStorage = v;
-                            _applyFilters();
-                          },
-                        ),
-                      ),
-                    ],
-                  ),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: TextButton(
-                      onPressed: () {
-                        _filterNameCtrl.clear();
-                        _filterVendorCtrl.clear();
-                        _filterCategory = null;
-                        _filterStorage = null;
-                        _applyFilters();
-                      },
-                      child: const Text('Clear Filters'),
-                    ),
-                  ),
-                ],
+      appBar: AppBar(
+        title: const Text('Ingredients'),
+        actions: [
+          IconButton(
+            tooltip: 'Refresh',
+            icon: const Icon(Icons.refresh),
+            onPressed: _load,
+          ),
+        ],
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(56),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+            child: TextField(
+              controller: _q,
+              decoration: InputDecoration(
+                hintText: 'Search ingredients or vendors…',
+                prefixIcon: const Icon(Icons.search),
+                isDense: true,
+                filled: true,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
               ),
             ),
-            const SizedBox(height: 12),
-
-            // Form
-            Form(
-              key: _formKey,
-              child: Column(
-                children: [
-                  TextFormField(
-                    controller: _nameCtrl,
-                    decoration: const InputDecoration(
-                      labelText: 'Ingredient Name',
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  DropdownButtonFormField<String>(
-                    value: _unit,
-                    hint: const Text('Select Unit'),
-                    items: _units
-                        .map((u) => DropdownMenuItem(value: u, child: Text(u)))
-                        .toList(),
-                    onChanged: (v) => setState(() => _unit = v),
-                  ),
-                  const SizedBox(height: 8),
-                  TextFormField(
-                    controller: _costCtrl,
-                    decoration: const InputDecoration(
-                      labelText: 'Cost per Unit',
-                    ),
-                    keyboardType: const TextInputType.numberWithOptions(
-                      decimal: true,
-                    ),
-                    inputFormatters: [
-                      FilteringTextInputFormatter.allow(
-                        RegExp(r'^\d*[,.]?\d{0,3}$'),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  // NEW: multi-vendor input
-                  TextFormField(
-                    controller: _vendorMultiCtrl,
-                    decoration: const InputDecoration(
-                      labelText:
-                          'Vendor(s) — comma separated (e.g., Metro, Al-Fatah)',
-                      helperText:
-                          'You can enter multiple vendors; first is stored as primary.',
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  DropdownButtonFormField<String>(
-                    value: _category,
+          ),
+        ),
+      ),
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: () {},
+        icon: const Icon(Icons.add),
+        label: const Text('Add ingredient'),
+      ),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+            child: Row(
+              children: [
+                Expanded(
+                  child: DropdownButtonFormField<String>(
+                    value: _cat,
+                    isDense: true,
                     hint: const Text('Category'),
                     items: _categories
                         .map((c) => DropdownMenuItem(value: c, child: Text(c)))
                         .toList(),
-                    onChanged: (v) => setState(() => _category = v),
+                    onChanged: (v) {
+                      setState(() => _cat = v);
+                      _applyFilters();
+                    },
                   ),
-                  const SizedBox(height: 8),
-                  DropdownButtonFormField<String>(
-                    value: _storage,
-                    hint: const Text('Storage Type'),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: DropdownButtonFormField<String>(
+                    value: _sto,
+                    isDense: true,
+                    hint: const Text('Storage'),
                     items: _storageTypes
                         .map((s) => DropdownMenuItem(value: s, child: Text(s)))
                         .toList(),
-                    onChanged: (v) => setState(() => _storage = v),
+                    onChanged: (v) {
+                      setState(() => _sto = v);
+                      _applyFilters();
+                    },
                   ),
-                  const SizedBox(height: 12),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      ElevatedButton(
-                        onPressed: _save,
-                        child: Text(
-                          _editingId == null ? 'Add Ingredient' : 'Update',
-                        ),
-                      ),
-                      if (_editingId != null)
-                        TextButton(
-                          onPressed: _clearForm,
-                          child: const Text('Cancel Edit'),
-                        ),
-                    ],
-                  ),
-                ],
-              ),
+                ),
+                IconButton(
+                  tooltip: 'Clear filters',
+                  icon: const Icon(Icons.clear_all),
+                  onPressed: () {
+                    setState(() {
+                      _cat = null;
+                      _sto = null;
+                      _q.clear();
+                    });
+                    _applyFilters();
+                  },
+                ),
+              ],
             ),
-            const SizedBox(height: 12),
-
-            // List
-            Expanded(
-              child: _loading
-                  ? const Center(child: CircularProgressIndicator())
-                  : _filtered.isEmpty
-                  ? const Center(child: Text('No ingredients found.'))
-                  : ListView.builder(
+          ),
+          const SizedBox(height: 6),
+          Expanded(
+            child: _loading
+                ? const Center(child: CircularProgressIndicator())
+                : _error != null
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Text(_error!, textAlign: TextAlign.center),
+                    ),
+                  )
+                : _filtered.isEmpty
+                ? const Center(child: Text('No ingredients found.'))
+                : RefreshIndicator(
+                    onRefresh: _load,
+                    child: ListView.separated(
+                      padding: const EdgeInsets.fromLTRB(12, 8, 12, 96),
                       itemCount: _filtered.length,
+                      separatorBuilder: (_, __) => const SizedBox(height: 8),
                       itemBuilder: (_, i) {
-                        final item = _filtered[i];
-                        final vendorList = (item['vendor_ids'] is List)
-                            ? (item['vendor_ids'] as List)
-                                  .map((e) => e?.toString())
-                                  .whereType<String>()
-                                  .toList()
-                            : <String>[
-                                if ((item['vendor_id'] ?? '')
-                                    .toString()
-                                    .trim()
-                                    .isNotEmpty)
-                                  (item['vendor_id'] as String),
-                              ];
+                        final r = _filtered[i];
+                        final name = (r['ingredient_name'] ?? '').toString();
+                        final unit = (r['unit'] ?? '').toString();
+                        final cost = r['cost_per_unit'];
+                        final storage = (r['storage_type'] ?? '').toString();
+                        final category = (r['category'] ?? '').toString();
+
+                        final calories = r['calories'] ?? 0;
+                        final protein = r['protein_g'] ?? 0;
+                        final carbs = r['carbs_g'] ?? 0;
+                        final fat = r['fat_g'] ?? 0;
+                        final fiber = r['fiber_g'] ?? 0;
+                        final sodium = r['sodium_mg'] ?? 0;
+                        final calcium = r['calcium_mg'] ?? 0;
+                        final iron = r['iron_mg'] ?? 0;
+
                         return Card(
                           child: ListTile(
-                            title: Text(item['ingredient_name'] ?? '-'),
+                            title: Text(name),
                             subtitle: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  'Unit: ${item['unit'] ?? '-'} • Cost: ${item['cost_per_unit'] ?? '-'}',
+                                  'Unit: ${unit.isEmpty ? '-' : unit} • Cost: ${cost ?? '-'}',
                                 ),
                                 Text(
-                                  'Category: ${item['category'] ?? '-'} • Storage: ${item['storage_type'] ?? '-'}',
+                                  'Category: ${category.isEmpty ? '-' : category} • Storage: ${storage.isEmpty ? '-' : storage}',
                                 ),
-                                if (vendorList.isNotEmpty)
-                                  Wrap(
-                                    spacing: 6,
-                                    children: vendorList
-                                        .map((v) => Chip(label: Text(v)))
-                                        .toList(),
-                                  ),
+                                const SizedBox(height: 6),
+
+                                // Macros styled per gram
+                                Wrap(
+                                  spacing: 12,
+                                  runSpacing: 4,
+                                  children: [
+                                    _iconText(
+                                      Icons.local_fire_department,
+                                      'Cal: ${(calories / 100).toStringAsFixed(2)} / g',
+                                      Colors.orange,
+                                    ),
+                                    _iconText(
+                                      Icons.fitness_center,
+                                      'P: ${(protein / 100).toStringAsFixed(2)} g',
+                                      Colors.green,
+                                    ),
+                                    _iconText(
+                                      Icons.bubble_chart,
+                                      'C: ${(carbs / 100).toStringAsFixed(2)} g',
+                                      Colors.blue,
+                                    ),
+                                    _iconText(
+                                      Icons.water_drop,
+                                      'F: ${(fat / 100).toStringAsFixed(2)} g',
+                                      Colors.purple,
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 4),
+
+                                // Micros styled
+                                Wrap(
+                                  spacing: 12,
+                                  runSpacing: 4,
+                                  children: [
+                                    _iconText(
+                                      Icons.spa,
+                                      'Fiber: ${(fiber / 100).toStringAsFixed(2)} g',
+                                      Colors.teal,
+                                    ),
+                                    _iconText(
+                                      Icons.kitchen,
+                                      'Na: ${(sodium / 100).toStringAsFixed(2)} mg',
+                                      Colors.blueGrey,
+                                    ),
+                                    _iconText(
+                                      Icons.local_drink,
+                                      'Ca: ${(calcium / 100).toStringAsFixed(2)} mg',
+                                      Colors.indigo,
+                                    ),
+                                    _iconText(
+                                      Icons.bloodtype,
+                                      'Fe: ${(iron / 100).toStringAsFixed(2)} mg',
+                                      Colors.redAccent,
+                                    ),
+                                  ],
+                                ),
                               ],
                             ),
-                            trailing: Row(
-                              mainAxisSize: MainAxisSize.min,
+                            trailing: Wrap(
+                              spacing: 4,
                               children: [
                                 IconButton(
+                                  tooltip: 'Edit',
                                   icon: const Icon(
                                     Icons.edit,
                                     color: Colors.blue,
                                   ),
-                                  onPressed: () => _edit(item),
+                                  onPressed: () {},
                                 ),
                                 IconButton(
+                                  tooltip: 'Delete',
                                   icon: const Icon(
                                     Icons.delete,
                                     color: Colors.red,
                                   ),
-                                  onPressed: () => _delete(item['id']),
+                                  onPressed: () => _delete(r['id'] as String),
                                 ),
                               ],
                             ),
@@ -511,10 +369,24 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
                         );
                       },
                     ),
-            ),
-          ],
-        ),
+                  ),
+          ),
+        ],
       ),
+    );
+  }
+
+  Widget _iconText(IconData icon, String text, Color color) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(icon, color: color, size: 18),
+        const SizedBox(width: 4),
+        Text(
+          text,
+          style: TextStyle(color: color, fontWeight: FontWeight.w600),
+        ),
+      ],
     );
   }
 }
