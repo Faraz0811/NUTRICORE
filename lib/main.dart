@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'home_navigation.dart';
+import 'auth/auth_gate.dart';
+import 'screens/landing/landing_login_screen.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -17,10 +19,6 @@ void main() async {
 class MyApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'NutriCore1',
-      home:
-          const HomeNavigation(), // 👈 New combined screen to add dish + ingredient, // 👈 This opens the ingredient form
-    );
+    return MaterialApp(title: 'NutriCore1', home: const AuthGate());
   }
 }
