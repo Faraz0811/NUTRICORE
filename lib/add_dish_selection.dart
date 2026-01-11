@@ -56,6 +56,8 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
   // ------------------ Client Rating State (in-memory) ------------------
   // key: "<clientId>::<dishId>", value: 'loved' | 'liked' | 'neutral' | 'disliked' | 'never_again'
   final Map<String, String> _clientDishRatings = {};
+  // Notes per dish per client (key: "<clientId>::<dishId>")
+  final Map<String, String> _clientDishNotes = {};
 
   String _ratingKey(String clientId, String dishId) =>
       '$clientId::$dishId'; // ------------------ Filters ------------------
@@ -70,8 +72,43 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
   String? _ratingFilter;
   // ------------------ Sort mode ------------------
   DishSortMode _sortMode = DishSortMode.nameAsc;
+  // ======================================================
+  // TOP MEAL TABS (NEW UI)
+  // ======================================================
+  static const List<String> _mealTabs = [
+    'all',
+    'breakfast',
+    'lunch',
+    'snack',
+    'dinner',
+  ];
 
-  // Ingredient universe (populated on load)
+  String _activeMealTab = 'all'; // change to 'lunch' if you prefer default
+
+  String _mealTabLabel(String key) {
+    switch (key) {
+      case 'breakfast':
+        return 'Breakfast';
+      case 'lunch':
+        return 'Lunch';
+      case 'snack':
+        return 'Evening Snack';
+      case 'dinner':
+        return 'Dinner';
+      default:
+        return 'All';
+    }
+  }
+
+  String _titleCase(String s) {
+    final t = s.trim();
+    if (t.isEmpty) return t;
+    return t
+        .split(RegExp(r'\s+'))
+        .map((w) => w.isEmpty ? w : (w[0].toUpperCase() + w.substring(1)))
+        .join(' ');
+  } // Ingredient universe (populated on load)
+
   final List<String> _allIngredients = [];
 
   // UI constants
@@ -118,10 +155,13 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
     if (widget.clientLock && widget.lockedClientId != null) {
       _clientMode = true;
       _selectedClientId = widget.lockedClientId;
+
+      // ✅ NEW: preload existing ratings + notes for locked client
+      _loadClientDishRatings(_selectedClientId!);
+      _loadClientDishNotes(_selectedClientId!);
     }
 
     _loadDishes();
-
     // ✅ Only load clients list if NOT locked (prevents privacy leak)
     if (!(widget.clientLock && widget.lockedClientId != null)) {
       _loadClients();
@@ -276,6 +316,9 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
         final rating = (r['rating'] ?? '').toString();
         if (dishId.isEmpty || rating.isEmpty) continue;
 
+        // ✅ NEW: Neutral is now “no rating”
+        if (rating == 'neutral') continue;
+
         final key = _ratingKey(clientId, dishId);
         _clientDishRatings[key] = rating;
       }
@@ -287,6 +330,126 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
   }
 
   // ======================================================
+  // LOAD NOTES FOR SELECTED CLIENT (MENU CONTEXT)
+  // ======================================================
+  Future<void> _loadClientDishNotes(String clientId) async {
+    try {
+      final rows = await _sb
+          .from('dish_notes')
+          .select('dish_id, note, context')
+          .eq('client_id', clientId)
+          .eq('context', 'menu');
+
+      _clientDishNotes.clear();
+
+      for (final r in List<Map<String, dynamic>>.from(rows as List)) {
+        final dishId = (r['dish_id'] ?? '').toString();
+        final note = (r['note'] ?? '').toString();
+        if (dishId.isEmpty || note.trim().isEmpty) continue;
+
+        _clientDishNotes[_ratingKey(clientId, dishId)] = note.trim();
+      }
+
+      if (mounted) setState(() {});
+    } catch (e) {
+      _toast('Failed to load notes: $e');
+    }
+  }
+
+  Future<void> _openDishNoteDialog({
+    required String clientId,
+    required String dishId,
+    required String dishName,
+  }) async {
+    final key = _ratingKey(clientId, dishId);
+    final existing = _clientDishNotes[key] ?? '';
+
+    final ctrl = TextEditingController(text: existing);
+
+    final result = await showDialog<String?>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Note for $dishName'),
+        content: TextField(
+          controller: ctrl,
+          maxLines: 5,
+          decoration: const InputDecoration(
+            hintText:
+                'Type feedback (e.g., less spicy, more sauce, too oily...)',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, null),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, ''), // clear note
+            child: const Text('Clear note'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+
+    ctrl.dispose();
+
+    if (result == null) return;
+
+    final newNote = result.trim();
+    setState(() {
+      if (newNote.isEmpty) {
+        _clientDishNotes.remove(key);
+      } else {
+        _clientDishNotes[key] = newNote;
+      }
+    });
+
+    await _saveClientDishNote(
+      clientId: clientId,
+      dishId: dishId,
+      note: newNote.isEmpty ? null : newNote,
+    );
+
+    _toast(newNote.isEmpty ? 'Note cleared' : 'Note saved');
+  }
+
+  // ======================================================
+  // SAVE NOTE TO Supabase
+  // ======================================================
+  Future<void> _saveClientDishNote({
+    required String clientId,
+    required String dishId,
+    required String? note, // null/empty => delete
+  }) async {
+    try {
+      final trimmed = (note ?? '').trim();
+
+      if (trimmed.isEmpty) {
+        await _sb.from('dish_notes').delete().match({
+          'client_id': clientId,
+          'dish_id': dishId,
+          'context': 'menu',
+        });
+      } else {
+        await _sb.from('dish_notes').upsert({
+          'client_id': clientId,
+          'dish_id': dishId,
+          'context': 'menu',
+          'note': trimmed,
+          'updated_at': DateTime.now().toIso8601String(),
+        }, onConflict: 'client_id,dish_id,context');
+      }
+    } catch (e) {
+      _toast('Failed to save note: $e');
+    }
+  }
+
+  // ======================================================
   // FILTERS + SEARCH
   // ======================================================
   void _applyFilters() => setState(() {});
@@ -294,8 +457,8 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
   int _filtersAppliedCount() {
     int n = 0;
     if ((_filterChef ?? '').isNotEmpty) n++;
-    if ((_filterMeal ?? '').isNotEmpty) n++;
-    if ((_filterCuisine ?? '').isNotEmpty) n++;
+    if (_activeMealTab != 'all')
+      n++; // meal tab selection    if ((_filterCuisine ?? '').isNotEmpty) n++;
     if (_filterIngredients.isNotEmpty) n++; // include
     if ((_filterCuisineExclude ?? '').isNotEmpty) n++;
     if (_filterIngredientsExclude.isNotEmpty) n++; // exclude
@@ -310,7 +473,7 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
     final meal = (_filterMeal ?? '').toLowerCase();
     final cuisine = (_filterCuisine ?? '').toLowerCase();
     final cuisineNo = (_filterCuisineExclude ?? '').toLowerCase();
-
+    final tabMeal = _activeMealTab.toLowerCase();
     final neededIngredients = _filterIngredients
         .map((e) => e.toLowerCase())
         .toList();
@@ -351,7 +514,12 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
           ingredients.any((ing) => ing.contains(q));
 
       final matchesChef = chef.isEmpty || chefNames.any((c) => c == chef);
-      final matchesMeal = meal.isEmpty || meals.any((m) => m == meal);
+      final matchesMealTab = tabMeal == 'all' || meals.any((m) => m == tabMeal);
+
+      // (Optional: keep the old _filterMeal logic if you ever re-enable it)
+      final matchesMealFilter = meal.isEmpty || meals.any((m) => m == meal);
+
+      final matchesMeal = matchesMealTab && matchesMealFilter;
       final matchesCuisine =
           cuisine.isEmpty || cuisines.any((c) => c == cuisine);
       // EXCLUDE: dish must NOT have this cuisine tag
@@ -1152,6 +1320,7 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
                               });
 
                               await _loadClientDishRatings(id);
+                              await _loadClientDishNotes(id);
                             },
                           );
                         },
@@ -1170,6 +1339,56 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
           },
         );
       },
+    );
+  }
+
+  // ======================================================
+  // GROUPING: cuisine -> dishes
+  // ======================================================
+  Map<String, List<Map<String, dynamic>>> _groupByCuisine(
+    List<Map<String, dynamic>> dishes,
+  ) {
+    final map = <String, List<Map<String, dynamic>>>{};
+
+    for (final d in dishes) {
+      final cuisines = ((d['cuisine_tags'] as List?) ?? [])
+          .map((e) => (e ?? '').toString().trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+
+      final key = cuisines.isNotEmpty ? cuisines.first : 'Other';
+      map.putIfAbsent(key, () => []).add(d);
+    }
+
+    final keys = map.keys.toList()
+      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+
+    return {for (final k in keys) k: map[k]!};
+  }
+
+  Widget _buildMealTabsBar() {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+      alignment: Alignment.centerLeft,
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: [
+            for (final t in _mealTabs)
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: ChoiceChip(
+                  label: Text(_mealTabLabel(t)),
+                  selected: _activeMealTab == t,
+                  onSelected: (_) {
+                    setState(() => _activeMealTab = t);
+                    _applyFilters();
+                  },
+                ),
+              ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -1252,7 +1471,7 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
             children: [
               // ⭐ CLIENT MODE BAR
               _buildClientModeBar(),
-
+              _buildMealTabsBar(), // ✅ NEW
               // existing filter bar
               _buildFilterBar(),
 
@@ -1266,20 +1485,75 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
                     ? const Center(child: Text('No dishes found.'))
                     : RefreshIndicator(
                         onRefresh: _loadDishes,
-                        child: ListView.separated(
-                          padding: EdgeInsets.fromLTRB(
-                            12,
-                            8,
-                            12,
-                            showToolbar ? 88 : 96,
-                          ),
-                          itemCount: filtered.length,
-                          separatorBuilder: (_, __) =>
-                              const SizedBox(height: 8),
-                          itemBuilder: (_, i) => _buildDishCard(
-                            filtered[i],
-                            index: i + 1, // 1‑based numbering
-                          ),
+                        child: Builder(
+                          builder: (context) {
+                            final grouped = _groupByCuisine(filtered);
+                            final cuisineKeys = grouped.keys.toList(
+                              growable: false,
+                            );
+
+                            return ListView.builder(
+                              padding: EdgeInsets.fromLTRB(
+                                12,
+                                8,
+                                12,
+                                showToolbar ? 88 : 96,
+                              ),
+                              itemCount: cuisineKeys.length,
+                              itemBuilder: (_, idx) {
+                                final cuisine = cuisineKeys[idx];
+                                final dishes = grouped[cuisine] ?? [];
+
+                                final title = _activeMealTab == 'all'
+                                    ? _titleCase(cuisine)
+                                    : '${_titleCase(cuisine)} ${_mealTabLabel(_activeMealTab)}';
+
+                                final subtitle =
+                                    '${dishes.length} dish${dishes.length == 1 ? '' : 'es'}';
+
+                                final cardHeight =
+                                    (_clientMode && _selectedClientId != null)
+                                    ? 410.0
+                                    : 330.0;
+                                return Padding(
+                                  padding: const EdgeInsets.only(bottom: 20),
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        title,
+                                        style: const TextStyle(
+                                          fontSize: 18,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        subtitle,
+                                        style: const TextStyle(
+                                          fontSize: 12,
+                                          color: Colors.black54,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 10),
+                                      SizedBox(
+                                        height: cardHeight,
+                                        child: ListView.separated(
+                                          scrollDirection: Axis.horizontal,
+                                          itemCount: dishes.length,
+                                          separatorBuilder: (_, __) =>
+                                              const SizedBox(width: 12),
+                                          itemBuilder: (_, i) =>
+                                              _buildDishMiniCard(dishes[i]),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              },
+                            );
+                          },
                         ),
                       ),
               ),
@@ -1293,7 +1567,7 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
   }
 
   // ======================================================
-  // CLIENT RATING ROW (UI only for now)
+  // CLIENT RATING ROW (4 ratings + note button)
   // ======================================================
   Widget _buildRatingRowForDish(String dishId, String dishName) {
     final clientId = _selectedClientId;
@@ -1301,22 +1575,26 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
 
     final key = _ratingKey(clientId, dishId);
     final current = _clientDishRatings[key]; // may be null
+    final note = _clientDishNotes[key]; // may be null
+    final hasNote = (note ?? '').trim().isNotEmpty;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const Text(
-          'Rate this dish for selected client:',
+          'Your rating',
           style: TextStyle(
             fontSize: 12,
             fontWeight: FontWeight.w600,
             color: Colors.black87,
           ),
         ),
-        const SizedBox(height: 4),
+        const SizedBox(height: 6),
+
+        // ✅ IMPORTANT: runSpacing must be >= 0 (no overlap)
         Wrap(
-          spacing: 6,
-          runSpacing: -4,
+          spacing: 8,
+          runSpacing: 8,
           children: [
             _ratingChip(
               'Loved',
@@ -1332,15 +1610,6 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
               'liked',
               Colors.orange,
               '🙂',
-              dishId,
-              dishName,
-              current,
-            ),
-            _ratingChip(
-              'Neutral',
-              'neutral',
-              Colors.blueGrey,
-              '😐',
               dishId,
               dishName,
               current,
@@ -1365,6 +1634,41 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
             ),
           ],
         ),
+
+        const SizedBox(height: 6),
+
+        // 📝 Add / edit note (bottom-right)
+        Align(
+          alignment: Alignment.centerRight,
+          child: TextButton.icon(
+            onPressed: () => _openDishNoteDialog(
+              clientId: clientId,
+              dishId: dishId,
+              dishName: dishName,
+            ),
+            icon: Icon(
+              hasNote ? Icons.edit_note : Icons.note_add_outlined,
+              size: 18,
+              color: Colors.deepPurple,
+            ),
+            label: Text(
+              hasNote ? 'Edit note' : 'Add note',
+              style: const TextStyle(fontSize: 12),
+            ),
+          ),
+        ),
+
+        // Optional: show a 1–2 line preview if note exists
+        if (hasNote)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(
+              'Note: ${note!.trim()}',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12, color: Colors.black54),
+            ),
+          ),
       ],
     );
   }
@@ -1493,6 +1797,7 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
                 if (!val) {
                   _selectedClientId = null;
                   _clientDishRatings.clear();
+                  _clientDishNotes.clear();
                   _ratingFilter = null;
                 }
               });
@@ -1568,14 +1873,6 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
                 final chef = await _pickChef();
                 if (chef != null) {
                   setState(() => _filterChef = chef['name']);
-                  _applyFilters();
-                  _toast('${_filtersAppliedCount()} filter(s) active');
-                }
-              }),
-              _buildFilterChip('Meal', _filterMeal, () async {
-                final picked = await _pickMealTypes();
-                if (picked != null && picked.isNotEmpty) {
-                  setState(() => _filterMeal = picked.first);
                   _applyFilters();
                   _toast('${_filtersAppliedCount()} filter(s) active');
                 }
@@ -1692,6 +1989,11 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
                     _minProtein = _maxProtein = null;
                     _minCarbs = _maxCarbs = null;
                     _minFat = _maxFat = null;
+                    // ✅ NEW: also reset the TOP meal tabs
+                    _activeMealTab = 'all';
+
+                    // ✅ Optional but recommended: also reset rating filter chips
+                    _ratingFilter = null;
                   });
                   _applyFilters();
                   _toast('All filters cleared');
@@ -1739,19 +2041,413 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
             const SizedBox(height: 8),
             Wrap(
               spacing: 8,
-              runSpacing: -4,
+              runSpacing: 8,
               children: [
                 _ratingFilterChip('All', null, Colors.grey),
                 _ratingFilterChip('Unrated', 'unrated', Colors.grey),
                 _ratingFilterChip('Loved', 'loved', Colors.red),
                 _ratingFilterChip('Liked', 'liked', Colors.orange),
-                _ratingFilterChip('Neutral', 'neutral', Colors.blueGrey),
                 _ratingFilterChip('Disliked', 'disliked', Colors.blue),
                 _ratingFilterChip('Never again', 'never_again', Colors.black87),
               ],
             ),
           ],
         ],
+      ),
+    );
+  }
+
+  // ======================================================
+  // NEW MINI CARD (used in horizontal lists)
+  // Keeps ALL functionality: select-mode, open recipe builder, profile, today, delete, ratings
+  // ======================================================
+  Widget _buildDishMiniCard(Map<String, dynamic> d) {
+    final id = (d['id'] ?? '').toString();
+    final selected = _selected.contains(id);
+    final inMenu = DayMenuState.dishIds.contains(id);
+
+    final name = (d['name'] ?? 'Untitled Dish').toString();
+
+    final chefNames = ((d['chef_names'] as List?) ?? [])
+        .map((e) => (e ?? '').toString().trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+
+    final ingredients = ((d['ingredients'] as List?) ?? [])
+        .map((e) => (e ?? '').toString().trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+
+    final cal = _num(d['cal_per_serv']);
+    final p = _num(d['protein_per_serv']);
+    final c = _num(d['carbs_per_serv']);
+    final f = _num(d['fat_per_serv']);
+
+    final cost = _num(d['cost_per_serv']);
+
+    // Macro ratio bar (4/4/9 rule)
+    final pKcal = p * 4;
+    final cKcal = c * 4;
+    final fKcal = f * 9;
+    final totalKcal = (pKcal + cKcal + fKcal).clamp(1, double.infinity);
+    final pPct = (pKcal / totalKcal) * 100;
+    final cPct = (cKcal / totalKcal) * 100;
+    final fPct = (fKcal / totalKcal) * 100;
+
+    String ingSummary() {
+      if (ingredients.isEmpty) return 'No ingredients';
+      final head = ingredients.take(3).join(', ');
+      return ingredients.length <= 3 ? head : '$head…';
+    }
+
+    Widget macroMiniBar() {
+      int flexOf(double pct) => pct.round().clamp(1, 100);
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(6),
+        child: Row(
+          children: [
+            Expanded(
+              flex: flexOf(pPct),
+              child: Container(
+                height: 6,
+                color: Colors.green.withOpacity(0.85),
+              ),
+            ),
+            Expanded(
+              flex: flexOf(cPct),
+              child: Container(height: 6, color: Colors.blue.withOpacity(0.85)),
+            ),
+            Expanded(
+              flex: flexOf(fPct),
+              child: Container(
+                height: 6,
+                color: Colors.purple.withOpacity(0.85),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    // Compact ratings (no title text)
+    Widget ratingCompact() {
+      final clientId = _selectedClientId;
+      if (clientId == null) return const SizedBox.shrink();
+
+      final key = _ratingKey(clientId, id);
+      final current = _clientDishRatings[key];
+
+      final note = _clientDishNotes[key] ?? '';
+      final hasNote = note.trim().isNotEmpty;
+
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // ✅ no overlap: runSpacing must be >= 0
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              _ratingChip(
+                'Loved',
+                'loved',
+                Colors.red,
+                '❤️',
+                id,
+                name,
+                current,
+              ),
+              _ratingChip(
+                'Liked',
+                'liked',
+                Colors.orange,
+                '🙂',
+                id,
+                name,
+                current,
+              ),
+              _ratingChip(
+                'Disliked',
+                'disliked',
+                Colors.blue,
+                '❌',
+                id,
+                name,
+                current,
+              ),
+              _ratingChip(
+                'Never again',
+                'never_again',
+                Colors.black87,
+                '🚫',
+                id,
+                name,
+                current,
+              ),
+            ],
+          ),
+
+          const SizedBox(height: 6),
+
+          // 📝 Add/Edit note button
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              onPressed: () => _openDishNoteDialog(
+                clientId: clientId,
+                dishId: id,
+                dishName: name,
+              ),
+              icon: Icon(
+                hasNote ? Icons.edit_note : Icons.note_add_outlined,
+                size: 18,
+                color: Colors.deepPurple,
+              ),
+              label: Text(
+                hasNote ? 'Edit note' : 'Add note',
+                style: const TextStyle(fontSize: 12),
+              ),
+            ),
+          ),
+
+          // Optional preview (2 lines)
+          if (hasNote)
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Text(
+                'Note: ${note.trim()}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12, color: Colors.black54),
+              ),
+            ),
+        ],
+      );
+    }
+
+    // Admin action menu (keeps features without cluttering the card)
+    Widget adminMenu() {
+      if (widget.clientLock) return const SizedBox.shrink();
+
+      return PopupMenuButton<String>(
+        tooltip: 'Actions',
+        onSelected: (v) async {
+          if (v == 'recipe') {
+            await _openRecipeBuilder(id);
+          } else if (v == 'edit') {
+            await _openAddDish(id: id);
+          } else if (v == 'profile') {
+            await _openDishProfile(id, name);
+          } else if (v == 'today') {
+            setState(() {
+              if (inMenu) {
+                DayMenuState.dishIds.remove(id);
+              } else {
+                DayMenuState.dishIds.add(id);
+              }
+            });
+            _toast(
+              inMenu ? "Removed from today's menu" : "Added to today's menu",
+            );
+          } else if (v == 'delete') {
+            await _deleteDish(id, name);
+          }
+        },
+        itemBuilder: (_) => [
+          const PopupMenuItem(
+            value: 'recipe',
+            child: Text('Open Recipe Builder'),
+          ),
+          const PopupMenuItem(value: 'edit', child: Text('Edit Dish')),
+          const PopupMenuItem(value: 'profile', child: Text('Dish Profile')),
+          PopupMenuItem(
+            value: 'today',
+            child: Text(
+              inMenu ? "Remove from Today's Menu" : "Add to Today's Menu",
+            ),
+          ),
+          const PopupMenuDivider(),
+          const PopupMenuItem(value: 'delete', child: Text('Delete Dish')),
+        ],
+        child: const Icon(Icons.more_horiz, size: 20),
+      );
+    }
+
+    return SizedBox(
+      width: 300,
+      child: Card(
+        elevation: 2,
+        color: selected ? Colors.deepPurple.shade50 : Colors.white,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(14),
+          onLongPress: widget.clientLock
+              ? null
+              : () {
+                  if (!_selectMode) _toggleSelectMode(true);
+                  _toggleSelected(id);
+                },
+          onTap: () {
+            if (widget.clientLock) return;
+            if (_selectMode) {
+              _toggleSelected(id);
+            } else {
+              _openRecipeBuilder(id);
+            }
+          },
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // Image placeholder (until you add real images)
+              ClipRRect(
+                borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(14),
+                ),
+                child: Container(
+                  height: 120,
+                  width: double.infinity,
+                  color: Colors.grey.shade200,
+                  child: Stack(
+                    children: [
+                      const Center(
+                        child: Icon(
+                          Icons.image,
+                          size: 36,
+                          color: Colors.black38,
+                        ),
+                      ),
+                      if (_selectMode)
+                        Positioned(
+                          top: 6,
+                          left: 6,
+                          child: Checkbox(
+                            value: selected,
+                            onChanged: (_) => _toggleSelected(id),
+                          ),
+                        ),
+                      if (!widget.clientLock)
+                        Positioned(
+                          top: 6,
+                          right: 6,
+                          child: Material(
+                            color: Colors.white.withOpacity(0.85),
+                            borderRadius: BorderRadius.circular(18),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                              ),
+                              child: adminMenu(),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      name,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+
+                    // Chef shown only in admin view
+                    if (!_clientMode &&
+                        !widget.clientLock &&
+                        chefNames.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Text(
+                          'by ${chefNames.first}',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: Colors.black54,
+                          ),
+                        ),
+                      ),
+
+                    const SizedBox(height: 6),
+                    Text(
+                      ingSummary(),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Colors.black54,
+                      ),
+                    ),
+
+                    const SizedBox(height: 8),
+
+                    // kcal + macros
+                    Row(
+                      children: [
+                        const Icon(
+                          Icons.local_fire_department,
+                          size: 16,
+                          color: Colors.orange,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          '${cal.toStringAsFixed(0)} kcal',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        const Spacer(),
+                        Text(
+                          'P ${p.toStringAsFixed(0)}g',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          'C ${c.toStringAsFixed(0)}g',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          'F ${f.toStringAsFixed(0)}g',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ],
+                    ),
+
+                    const SizedBox(height: 8),
+
+                    // price only in admin (not client mode)
+                    if (!_clientMode && !widget.clientLock)
+                      Text(
+                        'Rs ${cost.toStringAsFixed(0)}',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: Colors.green,
+                        ),
+                      ),
+
+                    const SizedBox(height: 8),
+
+                    // bottom macro bar
+                    macroMiniBar(),
+
+                    // ratings (only when client mode + client selected)
+                    if (_clientMode && _selectedClientId != null) ...[
+                      const SizedBox(height: 10),
+                      ratingCompact(),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

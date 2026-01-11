@@ -122,11 +122,15 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
 
                               setState(() {
                                 _selectedClientId = id;
-                                _clientIngredientRatings
-                                    .clear(); // clear old cache
+                                _clientIngredientRatings.clear();
+                                _clientIngredientNotes.clear();
+                                _prefFilter = null;
                               });
 
                               await _loadIngredientRatingsForClient(id);
+                              await _loadIngredientNotesForClient(id);
+
+                              _applyFilters();
                             },
                           );
                         },
@@ -161,7 +165,7 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
     // 4 = Allergic
 
     final options = [
-      {'value': 1, 'label': 'Okay'},
+      {'value': 1, 'label': 'Prefer'},
       {'value': 2, 'label': 'Less'},
       {'value': 3, 'label': 'Not at all'},
       {'value': 4, 'label': 'Allergic'},
@@ -213,11 +217,15 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
   String? _error;
 
   // ------------------ Filters ------------------
+  // ------------------ Filters ------------------
   final TextEditingController _q = TextEditingController();
   String? _cat;
   String? _sto;
   String? _vendor;
 
+  // STEP 8 (optional): client preference filter
+  // null = All, 0 = Unrated, 1 = Prefer, 2 = Less, 3 = Not at all, 4 = Allergic
+  int? _prefFilter;
   // ------------------ Constants ------------------
   static const _units = ['g', 'kg', 'ml', 'ltr', 'L', 'pcs'];
   static const _storageTypes = ['Dry', 'Fridge', 'Freezer'];
@@ -266,12 +274,15 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
   /// key: "<clientId>::<ingredientId>", value: rating int
   /// 0 = none, 1 = Okay, 2 = Less, 3 = Not at all, 4 = Allergic
   final Map<String, int> _clientIngredientRatings = {};
+  final Map<String, String> _clientIngredientNotes = {}; // ✅ NEW
+
   bool _clientMode = false;
   String? _selectedClientId;
 
+  // ✅ Optional but recommended (like Dishes rating filter row)
+
   String _ingredientRatingKey(String clientId, String ingredientId) =>
       '$clientId::$ingredientId';
-  @override
   @override
   void initState() {
     super.initState();
@@ -281,13 +292,12 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
       _clientMode = true;
       _selectedClientId = widget.lockedClientId;
 
-      // Load ratings for this locked client immediately
+      // ✅ Load ratings + notes for locked client immediately
       _loadIngredientRatingsForClient(widget.lockedClientId!);
+      _loadIngredientNotesForClient(widget.lockedClientId!);
     } else {
-      // Admin mode only: allow selecting any client
       _loadClients();
     }
-
     _load();
     _loadVendors();
   }
@@ -428,6 +438,131 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
     }
   }
 
+  Future<void> _loadIngredientNotesForClient(String clientId) async {
+    if (clientId.isEmpty) {
+      setState(() => _clientIngredientNotes.clear());
+      return;
+    }
+
+    try {
+      final rows = await _sb
+          .from('ingredient_notes')
+          .select('ingredient_id, note, context')
+          .eq('client_id', clientId)
+          .eq('context', 'menu');
+
+      final Map<String, String> newMap = {};
+      for (final row in List<Map<String, dynamic>>.from(rows as List)) {
+        final ingId = (row['ingredient_id'] ?? '').toString();
+        final note = (row['note'] ?? '').toString().trim();
+        if (ingId.isEmpty || note.isEmpty) continue;
+
+        newMap[_ingredientRatingKey(clientId, ingId)] = note;
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _clientIngredientNotes
+          ..clear()
+          ..addAll(newMap);
+      });
+    } catch (e) {
+      debugPrint('❌ Failed to load ingredient notes: $e');
+      if (!mounted) return;
+      setState(() => _clientIngredientNotes.clear());
+    }
+  }
+
+  Future<void> _saveIngredientNote({
+    required String clientId,
+    required String ingredientId,
+    required String? note, // null/empty => delete
+  }) async {
+    try {
+      final trimmed = (note ?? '').trim();
+
+      if (trimmed.isEmpty) {
+        await _sb.from('ingredient_notes').delete().match({
+          'client_id': clientId,
+          'ingredient_id': ingredientId,
+          'context': 'menu',
+        });
+      } else {
+        await _sb.from('ingredient_notes').upsert({
+          'client_id': clientId,
+          'ingredient_id': ingredientId,
+          'context': 'menu',
+          'note': trimmed,
+          'updated_at': DateTime.now().toIso8601String(),
+        }, onConflict: 'client_id,ingredient_id,context');
+      }
+    } catch (e) {
+      _toast('Failed to save note: $e');
+    }
+  }
+
+  Future<void> _openIngredientNoteDialog({
+    required String clientId,
+    required String ingredientId,
+    required String ingredientName,
+  }) async {
+    final key = _ingredientRatingKey(clientId, ingredientId);
+    final existing = _clientIngredientNotes[key] ?? '';
+
+    final ctrl = TextEditingController(text: existing);
+
+    final result = await showDialog<String?>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Note for $ingredientName'),
+        content: TextField(
+          controller: ctrl,
+          maxLines: 5,
+          decoration: const InputDecoration(
+            hintText:
+                'Type preference (e.g., no boiled, powdered only, less oily...)',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, null),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, ''), // clear note
+            child: const Text('Clear note'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+
+    ctrl.dispose();
+    if (result == null) return;
+
+    final newNote = result.trim();
+
+    setState(() {
+      if (newNote.isEmpty) {
+        _clientIngredientNotes.remove(key);
+      } else {
+        _clientIngredientNotes[key] = newNote;
+      }
+    });
+
+    await _saveIngredientNote(
+      clientId: clientId,
+      ingredientId: ingredientId,
+      note: newNote.isEmpty ? null : newNote,
+    );
+
+    _toast(newNote.isEmpty ? 'Note cleared' : 'Note saved');
+  }
+
   // ======================================================
   // FILTERING
   // ======================================================
@@ -477,7 +612,23 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
       final venOk = ven.isEmpty || vTxt.contains(ven);
       final qOk = q.isEmpty || name.contains(q) || vTxt.contains(q);
 
-      return catOk && stoOk && venOk && qOk;
+      // ⭐ STEP 8 (optional): preference filter (client mode only)
+      bool prefOk = true;
+      if (_clientMode && _selectedClientId != null && _prefFilter != null) {
+        final ingId = (r['id'] ?? '').toString();
+        final key = _ingredientRatingKey(_selectedClientId!, ingId);
+        final rating = _clientIngredientRatings[key] ?? 0; // 0 = unrated
+
+        if (_prefFilter == 0) {
+          // Unrated
+          prefOk = rating == 0;
+        } else {
+          // Prefer/Less/Not at all/Allergic
+          prefOk = rating == _prefFilter;
+        }
+      }
+
+      return catOk && stoOk && venOk && qOk && prefOk;
     }
 
     _filtered = _all.where(matches).toList();
@@ -505,7 +656,36 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
 
     return result;
   }
+
   // ======================================================
+  // STEP 5: GROUPING — category -> ingredients
+  // ======================================================
+  Map<String, List<Map<String, dynamic>>> _groupByCategory(
+    List<Map<String, dynamic>> rows,
+  ) {
+    final map = <String, List<Map<String, dynamic>>>{};
+
+    for (final r in rows) {
+      final cats = _rowCategories(
+        r,
+      ).map((e) => e.toString().trim()).where((e) => e.isNotEmpty).toList();
+
+      // Use first category as the section (same idea as cuisine grouping)
+      final key = cats.isNotEmpty ? cats.first : 'Others';
+
+      map.putIfAbsent(key, () => []).add(r);
+    }
+
+    final keys = map.keys.toList()
+      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+
+    // Return in sorted order
+    return {for (final k in keys) k: map[k]!};
+  }
+
+  // ======================================================
+  // ADD / EDIT FORM
+  // ======================================================  // ======================================================
   // ADD / EDIT FORM
   // ======================================================
 
@@ -927,6 +1107,8 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
                           _sto = null;
                           _vendor = null;
                           _q.clear();
+
+                          _prefFilter = null; // ✅ add this
                         });
                         _applyFilters();
                       },
@@ -992,7 +1174,7 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
             children: [
               // ⭐ NEW: client mode bar
               _buildClientModeBar(),
-
+              _buildPreferenceFilterBar(), // ✅ NEW
               // existing list / loading logic
               Expanded(
                 child: _loading
@@ -1003,12 +1185,69 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
                     ? const Center(child: Text('No ingredients found.'))
                     : RefreshIndicator(
                         onRefresh: _load,
-                        child: ListView.separated(
-                          padding: const EdgeInsets.fromLTRB(12, 8, 12, 96),
-                          itemCount: _filtered.length,
-                          separatorBuilder: (_, __) =>
-                              const SizedBox(height: 8),
-                          itemBuilder: (_, i) => _buildCard(_filtered[i], i),
+                        child: Builder(
+                          builder: (context) {
+                            final grouped = _groupByCategory(_filtered);
+                            final keys = grouped.keys.toList(growable: false);
+
+                            final cardHeight =
+                                (_clientMode && _selectedClientId != null)
+                                ? 380.0
+                                : 300.0;
+
+                            return ListView.builder(
+                              padding: EdgeInsets.fromLTRB(
+                                12,
+                                8,
+                                12,
+                                showToolbar ? 88 : 96,
+                              ),
+                              itemCount: keys.length,
+                              itemBuilder: (_, idx) {
+                                final cat = keys[idx];
+                                final items = grouped[cat] ?? [];
+
+                                return Padding(
+                                  padding: const EdgeInsets.only(bottom: 20),
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        cat,
+                                        style: const TextStyle(
+                                          fontSize: 18,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        '${items.length} ingredient${items.length == 1 ? '' : 's'}',
+                                        style: const TextStyle(
+                                          fontSize: 12,
+                                          color: Colors.black54,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 10),
+                                      SizedBox(
+                                        height: cardHeight,
+                                        child: ListView.separated(
+                                          scrollDirection: Axis.horizontal,
+                                          itemCount: items.length,
+                                          separatorBuilder: (_, __) =>
+                                              const SizedBox(width: 12),
+                                          itemBuilder: (_, i) =>
+                                              _buildIngredientMiniCard(
+                                                items[i],
+                                              ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              },
+                            );
+                          },
                         ),
                       ),
               ),
@@ -1018,6 +1257,377 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
           if (showToolbar) _buildBulkToolbar(),
         ],
       ),
+    );
+  }
+
+  Widget _buildIngredientMiniCard(Map<String, dynamic> r) {
+    final id = (r['id'] ?? '').toString();
+    final selected = _selected.contains(id);
+
+    final name = (r['ingredient_name'] ?? 'Unnamed').toString();
+    final cats = _rowCategories(r);
+    final categoryLabel = cats.isEmpty ? 'Others' : cats.first;
+    final storage = (r['storage_type'] ?? '-').toString();
+    final unit = (r['unit'] ?? '').toString();
+
+    final cal = (r['calories'] as num?)?.toDouble() ?? 0;
+    final p = (r['protein_g'] as num?)?.toDouble() ?? 0;
+    final c = (r['carbs_g'] as num?)?.toDouble() ?? 0;
+    final f = (r['fat_g'] as num?)?.toDouble() ?? 0;
+
+    final cost = (r['cost_per_unit'] as num?)?.toDouble() ?? 0;
+
+    // Macro ratio (by grams)
+    final totalMacro = (p + c + f).clamp(1e-6, double.infinity);
+    final pPct = (p / totalMacro) * 100;
+    final cPct = (c / totalMacro) * 100;
+    final fPct = (f / totalMacro) * 100;
+
+    Widget macroMiniBar() {
+      int flexOf(double pct) => pct.round().clamp(1, 100);
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(6),
+        child: Row(
+          children: [
+            Expanded(
+              flex: flexOf(pPct),
+              child: Container(
+                height: 6,
+                color: Colors.green.withOpacity(0.85),
+              ),
+            ),
+            Expanded(
+              flex: flexOf(cPct),
+              child: Container(height: 6, color: Colors.blue.withOpacity(0.85)),
+            ),
+            Expanded(
+              flex: flexOf(fPct),
+              child: Container(
+                height: 6,
+                color: Colors.purple.withOpacity(0.85),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    Widget adminMenu() {
+      if (widget.clientLock) return const SizedBox.shrink();
+
+      return PopupMenuButton<String>(
+        tooltip: 'Actions',
+        onSelected: (v) async {
+          if (v == 'edit') {
+            await _openForm(existing: r);
+          } else if (v == 'delete') {
+            await _delete(id);
+          }
+        },
+        itemBuilder: (_) => const [
+          PopupMenuItem(value: 'edit', child: Text('Edit ingredient')),
+          PopupMenuItem(value: 'delete', child: Text('Delete ingredient')),
+        ],
+        child: const Icon(Icons.more_horiz, size: 20),
+      );
+    }
+
+    Widget preferenceAndNote() {
+      if (!_clientMode || _selectedClientId == null)
+        return const SizedBox.shrink();
+
+      final clientId = _selectedClientId!;
+      final key = _ingredientRatingKey(clientId, id);
+
+      final current = _clientIngredientRatings[key] ?? 0;
+      final note = _clientIngredientNotes[key] ?? '';
+      final hasNote = note.trim().isNotEmpty;
+
+      Widget prefChip(String label, int value, Color color, String emoji) {
+        final isSelected = current == value;
+
+        return ActionChip(
+          label: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(emoji),
+              const SizedBox(width: 4),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: isSelected ? Colors.white : color,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+          onPressed: () => _updateIngredientRatingForCurrentClient(
+            id,
+            isSelected ? 0 : value, // toggle
+          ),
+          backgroundColor: isSelected
+              ? color.withOpacity(0.85)
+              : color.withOpacity(0.06),
+          shape: StadiumBorder(
+            side: BorderSide(
+              color: isSelected
+                  ? color.withOpacity(0.9)
+                  : color.withOpacity(0.4),
+            ),
+          ),
+        );
+      }
+
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              prefChip('Prefer', 1, Colors.green, '✅'),
+              prefChip('Less', 2, Colors.orange, '➖'),
+              prefChip('Not at all', 3, Colors.blueGrey, '🚫'),
+              prefChip('Allergic', 4, Colors.red, '🤧'),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              onPressed: () => _openIngredientNoteDialog(
+                clientId: clientId,
+                ingredientId: id,
+                ingredientName: name,
+              ),
+              icon: Icon(
+                hasNote ? Icons.edit_note : Icons.note_add_outlined,
+                size: 18,
+                color: Colors.deepPurple,
+              ),
+              label: Text(
+                hasNote ? 'Edit note' : 'Add note',
+                style: const TextStyle(fontSize: 12),
+              ),
+            ),
+          ),
+          if (hasNote)
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Text(
+                'Note: ${note.trim()}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12, color: Colors.black54),
+              ),
+            ),
+        ],
+      );
+    }
+
+    return SizedBox(
+      width: 300,
+      child: Card(
+        elevation: 2,
+        color: selected ? Colors.deepPurple.shade50 : Colors.white,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(14),
+          onLongPress: widget.clientLock
+              ? null
+              : () {
+                  if (!_selectMode) _toggleSelectMode(true);
+                  _toggleSelected(id);
+                },
+          onTap: () {
+            if (widget.clientLock) return;
+
+            if (_selectMode) {
+              _toggleSelected(id);
+            } else {
+              _openForm(existing: r);
+            }
+          },
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // Top placeholder area (matches dishes mini-card vibe)
+              ClipRRect(
+                borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(14),
+                ),
+                child: Container(
+                  height: 90,
+                  width: double.infinity,
+                  color: Colors.grey.shade200,
+                  child: Stack(
+                    children: [
+                      const Center(
+                        child: Icon(
+                          Icons.kitchen,
+                          size: 34,
+                          color: Colors.black38,
+                        ),
+                      ),
+                      if (_selectMode)
+                        Positioned(
+                          top: 6,
+                          left: 6,
+                          child: Checkbox(
+                            value: selected,
+                            onChanged: (_) => _toggleSelected(id),
+                          ),
+                        ),
+                      if (!widget.clientLock)
+                        Positioned(
+                          top: 6,
+                          right: 6,
+                          child: Material(
+                            color: Colors.white.withOpacity(0.85),
+                            borderRadius: BorderRadius.circular(18),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                              ),
+                              child: adminMenu(),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      name,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '$categoryLabel • $storage',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Colors.black54,
+                      ),
+                    ),
+
+                    const SizedBox(height: 8),
+
+                    Row(
+                      children: [
+                        const Icon(
+                          Icons.local_fire_department,
+                          size: 16,
+                          color: Colors.orange,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          '${cal.toStringAsFixed(0)} cal',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        const Spacer(),
+                        Text(
+                          'P ${p.toStringAsFixed(1)}g',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          'C ${c.toStringAsFixed(1)}g',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          'F ${f.toStringAsFixed(1)}g',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ],
+                    ),
+
+                    const SizedBox(height: 8),
+                    macroMiniBar(),
+
+                    const SizedBox(height: 8),
+
+                    if (!_clientMode && !widget.clientLock)
+                      Text(
+                        cost <= 0
+                            ? 'Cost: —'
+                            : 'Rs ${cost.toStringAsFixed(3)} ${unit.isEmpty ? '' : '/ $unit'}',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: Colors.green,
+                        ),
+                      ),
+
+                    if (_clientMode && _selectedClientId != null) ...[
+                      const SizedBox(height: 10),
+                      preferenceAndNote(),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPreferenceFilterBar() {
+    if (!_clientMode || _selectedClientId == null)
+      return const SizedBox.shrink();
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        children: [
+          _prefFilterChip('All', null, Colors.grey),
+          _prefFilterChip('Unrated', 0, Colors.grey),
+          _prefFilterChip('Prefer', 1, Colors.green),
+          _prefFilterChip('Less', 2, Colors.orange),
+          _prefFilterChip('Not at all', 3, Colors.blueGrey),
+          _prefFilterChip('Allergic', 4, Colors.red),
+        ],
+      ),
+    );
+  }
+
+  Widget _prefFilterChip(String label, int? value, Color color) {
+    final isSelected = _prefFilter == value;
+
+    return ChoiceChip(
+      label: Text(
+        label,
+        style: TextStyle(
+          fontSize: 12,
+          color: isSelected ? Colors.white : color,
+        ),
+      ),
+      selected: isSelected,
+      selectedColor: color.withOpacity(0.9),
+      backgroundColor: color.withOpacity(0.06),
+      onSelected: (_) {
+        setState(() {
+          _prefFilter = (_prefFilter == value) ? null : value;
+        });
+        _applyFilters();
+      },
     );
   }
 
@@ -1251,6 +1861,8 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
                 _clientMode = val;
                 if (!val) {
                   _clientIngredientRatings.clear();
+                  _clientIngredientNotes.clear();
+                  _prefFilter = null;
                 }
               });
 
@@ -1292,6 +1904,13 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
       ),
     );
   } // BULK TOOLBAR + HELPERS
+  // ======================================================
+
+  // ======================================================
+  // STEP 8 (optional): Preference filter chips
+  // ======================================================
+
+  // BULK TOOLBAR + HELPERS
   // ======================================================
 
   Widget _buildBulkToolbar() {

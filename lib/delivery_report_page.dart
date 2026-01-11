@@ -3,10 +3,16 @@
 // ======================================================
 
 import 'dart:html' as html; // Web download API
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
+
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 class DeliveryReportPage extends StatefulWidget {
   final DateTime date;
@@ -25,8 +31,58 @@ class DeliveryReportPage extends StatefulWidget {
 }
 
 class _DeliveryReportPageState extends State<DeliveryReportPage> {
+  final _sb = Supabase.instance.client;
+  // ⭐ Preset email groups
+  final Map<String, String> _emailPresets = {
+    'Writers': 'writer1@email.com, writer2@email.com',
+    'Kitchen': 'kitchen@email.com',
+    'Management': 'faraz.anwer.mdc@gmail.com',
+  };
+
   String _search = '';
   bool _compactMode = false; // ⭐ toggle views
+  String? _selectedEmailPreset;
+
+  // ✅ Saved recipients
+  static const String _emailPrefsKey = 'delivery_report_recipients_v1';
+  String _savedRecipientsRaw = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSavedRecipients();
+    // ⭐ Default email preset
+    _selectedEmailPreset = 'Writers';
+  }
+
+  Future<void> _loadSavedRecipients() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(() {
+      _savedRecipientsRaw = prefs.getString(_emailPrefsKey) ?? '';
+    });
+  }
+
+  Future<void> _saveRecipientsRaw(String raw) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_emailPrefsKey, raw);
+    if (!mounted) return;
+    setState(() => _savedRecipientsRaw = raw);
+  }
+
+  List<String> _parseRecipients(String raw) {
+    // comma / newline / semicolon separated
+    return raw
+        .split(RegExp(r'[,\n;]+'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+  }
+
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
 
   String get _dateStr => DateFormat('yyyy-MM-dd').format(widget.date);
 
@@ -51,10 +107,7 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
     );
   }
 
-  // ======================================================
-  // PDF EXPORT (WEB SAFE)
-  // ======================================================
-  Future<void> _exportPdf() async {
+  Future<Uint8List> _buildPdfBytes() async {
     final pdf = pw.Document();
 
     pdf.addPage(
@@ -72,16 +125,163 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
       ),
     );
 
-    final bytes = await pdf.save();
+    return pdf.save();
+  }
+
+  // ======================================================
+  // PDF EXPORT (WEB SAFE)
+  // ======================================================
+  Future<void> _exportPdf() async {
+    final bytes = await _buildPdfBytes();
 
     final blob = html.Blob([bytes], 'application/pdf');
     final url = html.Url.createObjectUrlFromBlob(blob);
 
-    final anchor = html.AnchorElement(href: url)
+    html.AnchorElement(href: url)
       ..download = "delivery-report-$_dateStr.pdf"
       ..click();
 
     html.Url.revokeObjectUrl(url);
+  }
+
+  Future<void> _emailReport() async {
+    final toCtrl = TextEditingController(text: _savedRecipientsRaw);
+    final subjectCtrl = TextEditingController(
+      text: 'Delivery Report – $_dateStr',
+    );
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Email delivery report'),
+        content: SizedBox(
+          width: 520,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              // ⭐ EMAIL PRESET BUTTONS
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: _emailPresets.entries.map((entry) {
+                  final selected = _selectedEmailPreset == entry.key;
+
+                  return ChoiceChip(
+                    label: Text(entry.key),
+                    selected: selected,
+                    onSelected: (_) {
+                      setState(() {
+                        _selectedEmailPreset = entry.key;
+                        toCtrl.text = entry.value;
+                      });
+                    },
+                  );
+                }).toList(),
+              ),
+
+              const SizedBox(height: 12),
+
+              TextField(
+                controller: toCtrl,
+                maxLines: 3,
+                decoration: const InputDecoration(
+                  labelText: 'Recipients (comma or new-line separated)',
+                  hintText: 'rider1@email.com, rider2@email.com',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+
+              const SizedBox(height: 12),
+              TextField(
+                controller: subjectCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Subject',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'Tip: This will send the PDF as an attachment (no download needed).',
+                style: TextStyle(fontSize: 12, color: Colors.black54),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton.icon(
+            icon: const Icon(Icons.send),
+            onPressed: () => Navigator.pop(ctx, true),
+            label: const Text('Send'),
+          ),
+        ],
+      ),
+    );
+
+    if (ok != true) return;
+
+    final raw = toCtrl.text.trim();
+    final to = _parseRecipients(raw);
+
+    if (to.isEmpty) {
+      _toast('Please enter at least one recipient email.');
+      return;
+    }
+
+    await _saveRecipientsRaw(raw);
+
+    // Progress UI
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const AlertDialog(
+        content: SizedBox(
+          height: 70,
+          child: Row(
+            children: [
+              CircularProgressIndicator(),
+              SizedBox(width: 16),
+              Expanded(child: Text('Sending email...')),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    try {
+      final pdfBytes = await _buildPdfBytes();
+      final pdfBase64 = base64Encode(pdfBytes);
+
+      final res = await _sb.functions.invoke(
+        'send-delivery-report',
+        body: {
+          'to': to, // list of emails
+          'dateStr': _dateStr,
+          'subject': subjectCtrl.text.trim(),
+          'pdfBase64': pdfBase64,
+        },
+      );
+
+      // Close progress dialog
+      if (mounted) Navigator.pop(context);
+
+      if (res.status != 200) {
+        _toast('Email failed (status ${res.status}): ${res.data}');
+        return;
+      }
+
+      _toast('Email sent ✅');
+      setState(() {
+        _selectedEmailPreset = null;
+      });
+    } catch (e) {
+      // Close progress dialog
+      if (mounted) Navigator.pop(context);
+      _toast('Email failed: $e');
+    }
   }
 
   pw.Widget _buildClientBlockPdf(Map<String, dynamic> row) {
@@ -158,7 +358,13 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
         title: Text("Delivery report – $_dateStr"),
         actions: [
           IconButton(
+            icon: const Icon(Icons.email),
+            tooltip: 'Email report',
+            onPressed: _emailReport,
+          ),
+          IconButton(
             icon: const Icon(Icons.picture_as_pdf),
+            tooltip: 'Download PDF',
             onPressed: _exportPdf,
           ),
         ],
