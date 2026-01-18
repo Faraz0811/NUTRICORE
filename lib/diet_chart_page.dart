@@ -21,6 +21,10 @@ import 'intake_wizard/client_form_wizard.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:intl/intl.dart';
 
+enum _SelectionFilter { all, selectedOnly, unselectedOnly }
+
+enum _DishPickMode { menuOnly, allDishes }
+
 class DietChartPage extends StatefulWidget {
   const DietChartPage({Key? key}) : super(key: key);
 
@@ -78,23 +82,72 @@ class _DietChartPageState extends State<DietChartPage> {
   bool _showInactiveClients = false;
   bool _alertFilterOnly = false; // ⭐ NEW: show only clients that have alerts
   // ⭐ NEW: History Filter Variables
+  // ⭐ NEW: Selection filter (All / Selected / Unselected)
+  _SelectionFilter _selectionFilter = _SelectionFilter.all;
   DateTime? _historyDate;
+
+  // ⭐ NEW: History meal filter
+  // null = All meals, 1..4 = specific meal
+  int? _historyMealNumber;
+
   List<String> _historyDishIds = []; // multiple dishes
-  bool _historyShowNonReceivers = false; // ⭐ NEW: Rider filter
-  bool _historyMatchAllDishes = true; // ✅ true = AND (all), false = OR (any)
-  // ⭐ NEW: List of filtered client IDs based on history
+
+  // ⭐ NEW: History status filter
+  // false = Received, true = Did NOT receive
+  bool _historyShowNonReceivers = false;
+
+  bool _historyMatchAllDishes = true;
   List<String> _historyClientIds = [];
   // ⭐ MULTI-DISH history selection
 
-  // ⭐ TODAY'S MENU (in-memory only for the selected date)
+  // ⭐ TODAY'S MENU
+  // We keep DayMenuState.dishIds as the UNION of all meal menus (so other pages won't break).
   Set<String> get _dayMenuDishIds => DayMenuState.dishIds;
-  final Map<String, int> _dayMenuCounts = {}; // dish_id -> total servings
 
+  // meal_number (1–4) -> dish IDs for that meal
+  final Map<int, Set<String>> _dayMenuDishIdsByMeal = {
+    1: <String>{},
+    2: <String>{},
+    3: <String>{},
+    4: <String>{},
+  };
+
+  // dish_id -> total servings across all clients for the day
+  final Map<String, int> _dayMenuCounts = {};
   @override
   void initState() {
     super.initState();
     _loadPresets(); // load saved preset/notes first (fire-and-forget)
     _loadAll(); // then load data from Supabase
+  }
+
+  Future<void> _confirmLogout() async {
+    // Optional: warn if you have unsaved changes
+    final message = _dirty
+        ? 'You have unsaved changes. Logout anyway?'
+        : 'Logout from NutriCore?';
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Confirm logout'),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Logout'),
+          ),
+        ],
+      ),
+    );
+
+    if (ok != true) return;
+
+    await Supabase.instance.client.auth.signOut();
   }
 
   // ======================================================
@@ -214,33 +267,56 @@ class _DietChartPageState extends State<DietChartPage> {
           .order('dish_index');
 
       // ⭐ Load today's menu from database (safe typed version)
-      final rawMenuRows = await _sb
-          .from('day_menus')
-          .select('dish_id, servings')
-          .eq('plan_date', dateStr);
+      // ⭐ Load today's menu from database (with meal_number)
+      List<Map<String, dynamic>> menuRowsDay = [];
 
-      final List<Map<String, dynamic>> menuRowsDay =
-          ((rawMenuRows as List?)?.cast<Map<String, dynamic>>() ?? []);
+      try {
+        final rawMenuRows = await _sb
+            .from('day_menus')
+            .select('dish_id, servings, meal_number')
+            .eq('plan_date', dateStr);
 
-      // ----------------------------------------------
-      // Update dish IDs (just the list of dish_id)
-      // ----------------------------------------------
-      _dayMenuDishIds
-        ..clear()
-        ..addAll(menuRowsDay.map((m) => m['dish_id'].toString()));
+        menuRowsDay = (rawMenuRows as List).cast<Map<String, dynamic>>();
+      } catch (_) {
+        // Backward-compatible fallback if meal_number doesn't exist yet
+        final rawMenuRows = await _sb
+            .from('day_menus')
+            .select('dish_id, servings')
+            .eq('plan_date', dateStr);
 
-      // ----------------------------------------------
-      // Update servings count map
-      // dish_id → servings
-      // ----------------------------------------------
-      _dayMenuCounts
-        ..clear()
-        ..addEntries(
-          menuRowsDay.map(
-            (m) => MapEntry(m['dish_id'].toString(), m['servings'] ?? 0),
-          ),
-        );
-      // 6) LOAD MENU RATINGS (context = 'menu') FOR ALL CLIENTS ON THIS PAGE
+        menuRowsDay = (rawMenuRows as List)
+            .cast<Map<String, dynamic>>()
+            .map((m) => {...m, 'meal_number': 1})
+            .toList();
+      }
+
+      // Reset per-meal sets
+      for (int m = 1; m <= 4; m++) {
+        _dayMenuDishIdsByMeal[m]!.clear();
+      }
+
+      // Fill meal sets + counts
+      _dayMenuCounts.clear();
+
+      for (final row in menuRowsDay) {
+        final dishId = (row['dish_id'] ?? '').toString();
+        if (dishId.isEmpty) continue;
+
+        final mealNum = (row['meal_number'] as num?)?.toInt() ?? 1;
+        final safeMeal = (mealNum < 1)
+            ? 1
+            : (mealNum > 4)
+            ? 4
+            : mealNum;
+
+        _dayMenuDishIdsByMeal[safeMeal]!.add(dishId);
+
+        final servings = (row['servings'] as num?)?.toInt() ?? 0;
+        _dayMenuCounts[dishId] = servings;
+      }
+
+      // Sync union (compat for existing code)
+      _syncDayMenuUnionFromMeals(); // 6) LOAD MENU RATINGS (context = 'menu') FOR ALL CLIENTS ON THIS PAGE
       _menuRatings.clear();
       final clientIds = _clients.map((c) => c['id'].toString()).toList();
       if (clientIds.isNotEmpty) {
@@ -275,12 +351,11 @@ class _DietChartPageState extends State<DietChartPage> {
       _todayDishIds.clear(); // make sure it is per-date
       for (final row in dietRows as List) {
         final cid = row['client_id'].toString();
-        final mealNum = row['meal_number'] ?? 1;
+        final mealNum = (row['meal_number'] as num?)?.toInt() ?? 1;
 
         final dishId = row['dish_id']?.toString() ?? '';
-        final servings = row['servings'] ?? 1;
-        final preset = row['preset'] ?? 'Normal';
-
+        final servings = (row['servings'] as num?)?.toInt() ?? 1;
+        final preset = (row['preset'] ?? 'Normal').toString();
         // track which dishes are actually used today
         if (dishId.isNotEmpty) {
           _todayDishIds.add(dishId);
@@ -433,6 +508,48 @@ class _DietChartPageState extends State<DietChartPage> {
 
                       const SizedBox(height: 16),
 
+                      // MEAL PICKER -----------------------
+                      const Text(
+                        "Meal:",
+                        style: TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      const SizedBox(height: 6),
+                      DropdownButtonFormField<int?>(
+                        value: _historyMealNumber,
+                        decoration: const InputDecoration(
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                        items: const [
+                          DropdownMenuItem<int?>(
+                            value: null,
+                            child: Text('All meals'),
+                          ),
+                          DropdownMenuItem<int?>(
+                            value: 1,
+                            child: Text('Meal 1'),
+                          ),
+                          DropdownMenuItem<int?>(
+                            value: 2,
+                            child: Text('Meal 2'),
+                          ),
+                          DropdownMenuItem<int?>(
+                            value: 3,
+                            child: Text('Meal 3'),
+                          ),
+                          DropdownMenuItem<int?>(
+                            value: 4,
+                            child: Text('Meal 4 / Snack'),
+                          ),
+                        ],
+                        onChanged: (v) {
+                          setState(() => _historyMealNumber = v);
+                          setStateDialog(() {});
+                        },
+                      ),
+
+                      const SizedBox(height: 16),
+
                       // DISHES ---------------------------
                       const Text(
                         "Select Dish(es)",
@@ -460,14 +577,20 @@ class _DietChartPageState extends State<DietChartPage> {
                         icon: const Icon(Icons.add),
                         label: const Text("Add Dish"),
                         onPressed: () async {
-                          final picked = await _pickDishDialog();
-                          if (picked != null) {
-                            final id = picked['id'].toString();
-                            if (!_historyDishIds.contains(id)) {
-                              setState(() => _historyDishIds.add(id));
-                            }
-                            setStateDialog(() {});
+                          final picked = await _pickHistoryDishDialog(
+                            date: _historyDate,
+                            mealNumber: _historyMealNumber,
+                          );
+
+                          if (picked == null) return;
+
+                          final id = picked['id'].toString();
+                          if (id.isEmpty) return;
+
+                          if (!_historyDishIds.contains(id)) {
+                            setState(() => _historyDishIds.add(id));
                           }
+                          setStateDialog(() {});
                         },
                       ),
                       const SizedBox(height: 16),
@@ -581,12 +704,17 @@ class _DietChartPageState extends State<DietChartPage> {
 
     try {
       // Load all rows for selected dishes on that date
-      final rows = await _sb
+      var query = _sb
           .from('diet_chart')
-          .select('client_id, dish_id')
+          .select('client_id, dish_id, meal_number')
           .eq('plan_date', dateStr)
           .in_('dish_id', dishIdList);
 
+      if (_historyMealNumber != null) {
+        query = query.eq('meal_number', _historyMealNumber);
+      }
+
+      final rows = await query;
       final rowsList = List<Map<String, dynamic>>.from(rows as List);
 
       // client -> set of selected dishes they received
@@ -640,14 +768,59 @@ class _DietChartPageState extends State<DietChartPage> {
   void _clearHistoryFilter() {
     setState(() {
       _historyDate = null;
+      _historyMealNumber = null; // ✅ NEW
       _historyDishIds.clear();
 
-      // If you added AND/OR mode:
       _historyMatchAllDishes = true; // ✅ default = AND
-
       _historyShowNonReceivers = false;
+
       _historyClientIds = [];
     });
+  }
+
+  void _unselectAllClients() {
+    setState(() {
+      _selected.clear();
+
+      // If user was viewing Selected-only, don’t leave them on an empty screen
+      if (_selectionFilter == _SelectionFilter.selectedOnly) {
+        _selectionFilter = _SelectionFilter.all;
+      }
+    });
+  }
+
+  void _selectRemainingClients() {
+    final base = _filteredClientsBase;
+
+    if (base.isEmpty) {
+      _toast('No clients in the current filters.');
+      return;
+    }
+
+    // Remaining = base-filtered minus currently selected
+    final remainingIds = base
+        .map((c) => c['id'].toString())
+        .where((id) => id.isNotEmpty && !_selected.contains(id))
+        .toList();
+
+    if (remainingIds.isEmpty) {
+      _toast('No remaining clients — everything is already selected.');
+      return;
+    }
+
+    setState(() {
+      _selected
+        ..clear()
+        ..addAll(remainingIds);
+
+      // Show the new working set immediately
+      _selectionFilter = _SelectionFilter.selectedOnly;
+    });
+  }
+
+  void _collapseAllClients() {
+    if (_expanded.isEmpty) return;
+    setState(() => _expanded.clear());
   }
 
   // ======================================================
@@ -960,7 +1133,10 @@ class _DietChartPageState extends State<DietChartPage> {
                           InkWell(
                             onTap: () async {
                               // Prefer today's menu; fall back to full list with search
-                              final picked = await _pickDishDialog();
+                              final mealNum = (row['meal'] as int?) ?? 1;
+                              final picked = await _pickDishForMealDialog(
+                                mealNum,
+                              );
                               if (picked == null) return;
 
                               final id = picked['id'].toString();
@@ -1778,8 +1954,8 @@ class _DietChartPageState extends State<DietChartPage> {
     return _dishes;
   }
 
-  // Filter clients by search + rider filter
-  List<Map<String, dynamic>> get _filteredClients {
+  // Filter clients by search + rider filter (NO selection-filter here)
+  List<Map<String, dynamic>> get _filteredClientsBase {
     final q = _search.trim().toLowerCase();
 
     // Start with all clients
@@ -1793,12 +1969,14 @@ class _DietChartPageState extends State<DietChartPage> {
       if (_selectedRiderId != null) {
         if (c['rider_id']?.toString() != _selectedRiderId) return false;
       }
-      // ⭐ NEW: Group filter (client can belong to many groups)
+
+      // Group filter (client can belong to many groups)
       if (_selectedGroupId != null) {
         final cid = c['id'].toString();
         final groupsForClient = _clientGroupIds[cid] ?? const <String>{};
         if (!groupsForClient.contains(_selectedGroupId)) return false;
       }
+
       // Search filter
       if (q.isNotEmpty) {
         final name = (c['full_name'] ?? '').toString().toLowerCase();
@@ -1809,8 +1987,7 @@ class _DietChartPageState extends State<DietChartPage> {
       return true;
     }).toList();
 
-    // ⭐ APPLY MEAL HISTORY FILTER
-    // Only apply when date AND dish are selected
+    // APPLY MEAL HISTORY FILTER
     final bool historyConfigured =
         _historyDate != null && _historyDishIds.isNotEmpty;
 
@@ -1824,9 +2001,33 @@ class _DietChartPageState extends State<DietChartPage> {
       }
     }
 
-    // ⭐ NEW: only clients that have alerts in today's plan
+    // Only clients that have alerts in today's plan
     if (_alertFilterOnly) {
       list = list.where((c) => _clientHasAlert(c['id'].toString())).toList();
+    }
+
+    return list;
+  }
+
+  // Visible clients list (selection filter applied on top)
+  List<Map<String, dynamic>> get _filteredClients {
+    var list = _filteredClientsBase;
+
+    switch (_selectionFilter) {
+      case _SelectionFilter.selectedOnly:
+        list = list
+            .where((c) => _selected.contains(c['id'].toString()))
+            .toList();
+        break;
+
+      case _SelectionFilter.unselectedOnly:
+        list = list
+            .where((c) => !_selected.contains(c['id'].toString()))
+            .toList();
+        break;
+
+      case _SelectionFilter.all:
+        break;
     }
 
     return list;
@@ -2145,6 +2346,129 @@ class _DietChartPageState extends State<DietChartPage> {
   }
 
   // ======================================================
+  // DISH PICKER FOR A SPECIFIC MEAL
+  // - Default shows Today's menu dishes for that meal
+  // - One-click switch to "All dishes"
+  // ======================================================
+  Future<Map<String, dynamic>?> _pickDishForMealDialog(int mealNumber) async {
+    final menuIds = _dayMenuDishIdsByMeal[mealNumber] ?? const <String>{};
+    final bool hasMenu = menuIds.isNotEmpty;
+
+    bool showAll = !hasMenu;
+    String q = '';
+
+    List<Map<String, dynamic>> baseList() {
+      if (showAll || !hasMenu) return _dishes;
+
+      return _dishes
+          .where((d) => menuIds.contains((d['id'] ?? '').toString()))
+          .toList();
+    }
+
+    return showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setSB) {
+            final list = baseList();
+
+            final filtered = list.where((d) {
+              final name = (d['name'] ?? '').toString().toLowerCase();
+              return q.isEmpty || name.contains(q);
+            }).toList();
+
+            // Sort only when showing ALL dishes (menu list ordering can stay simple)
+            if (showAll) {
+              filtered.sort((a, b) {
+                return (a['name'] ?? '').toString().toLowerCase().compareTo(
+                  (b['name'] ?? '').toString().toLowerCase(),
+                );
+              });
+            }
+
+            return AlertDialog(
+              title: Text('Select Dish — ${_menuMealLabel(mealNumber)}'),
+              content: SizedBox(
+                width: 420,
+                height: 480,
+                child: Column(
+                  children: [
+                    Row(
+                      children: [
+                        ChoiceChip(
+                          label: const Text("Today's menu"),
+                          selected: !showAll,
+                          onSelected: hasMenu
+                              ? (_) => setSB(() {
+                                  showAll = false;
+                                  q = '';
+                                })
+                              : null,
+                        ),
+                        const SizedBox(width: 8),
+                        ChoiceChip(
+                          label: const Text("All dishes"),
+                          selected: showAll,
+                          onSelected: (_) => setSB(() {
+                            showAll = true;
+                            q = '';
+                          }),
+                        ),
+                        const Spacer(),
+                        if (!hasMenu)
+                          const Text(
+                            'No menu dishes for this meal',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: Colors.black54,
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      decoration: const InputDecoration(
+                        prefixIcon: Icon(Icons.search),
+                        hintText: "Search dish…",
+                      ),
+                      onChanged: (text) => setSB(() {
+                        q = text.trim().toLowerCase();
+                      }),
+                    ),
+                    const SizedBox(height: 8),
+                    Expanded(
+                      child: ListView.builder(
+                        itemCount: filtered.length,
+                        itemBuilder: (_, i) {
+                          final d = filtered[i];
+                          final cal = d['calories'] ?? 0;
+                          final calNum = (cal is num) ? cal.toDouble() : 0.0;
+
+                          return ListTile(
+                            title: Text((d['name'] ?? 'Unnamed').toString()),
+                            subtitle: Text('${calNum.toStringAsFixed(0)} kcal'),
+                            onTap: () => Navigator.pop(ctx, d),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Cancel'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  // ======================================================
   // DISH PICKER LIMITED TO TODAY'S MENU (fallback to full list)
   // ======================================================
   Future<Map<String, dynamic>?> _pickDishFromMenuDialog() async {
@@ -2226,6 +2550,207 @@ class _DietChartPageState extends State<DietChartPage> {
     );
   }
 
+  /// ⭐ History Filter helper:
+  /// Returns dishes that were actually used in diet_chart for a given date,
+  /// optionally limited to one meal number.
+  Future<List<Map<String, dynamic>>> _historyMenuDishesForDate(
+    DateTime date, {
+    int? mealNumber,
+  }) async {
+    final dateStr = _yyyyMmDd(date);
+
+    try {
+      final q = _sb
+          .from('diet_chart')
+          .select('dish_id')
+          .eq('plan_date', dateStr);
+
+      if (mealNumber != null) {
+        q.eq('meal_number', mealNumber);
+      }
+
+      final rows = await q;
+      final rowsList = List<Map<String, dynamic>>.from(rows as List);
+
+      final ids = <String>{};
+      for (final r in rowsList) {
+        final did = (r['dish_id'] ?? '').toString();
+        if (did.isNotEmpty) ids.add(did);
+      }
+
+      final list = _dishes
+          .where((d) => ids.contains((d['id'] ?? '').toString()))
+          .toList();
+
+      list.sort(
+        (a, b) => (a['name'] ?? '').toString().toLowerCase().compareTo(
+          (b['name'] ?? '').toString().toLowerCase(),
+        ),
+      );
+
+      return list;
+    } catch (e) {
+      debugPrint('History menu load failed: $e');
+      return [];
+    }
+  }
+
+  /// ⭐ Dish picker used by the Meal History Filter.
+  /// - "Menu": dishes used on the selected history date (and meal if selected)
+  /// - "All dishes": full list
+  Future<Map<String, dynamic>?> _pickHistoryDishDialog({
+    required DateTime? date,
+    int? mealNumber,
+  }) async {
+    final String title = mealNumber == null
+        ? 'Select Dish'
+        : 'Select Dish — Meal $mealNumber';
+
+    // Preload menu dishes (from diet_chart on that date)
+    List<Map<String, dynamic>> menuDishes = [];
+    if (date != null) {
+      menuDishes = await _historyMenuDishesForDate(
+        date,
+        mealNumber: mealNumber,
+      );
+    }
+
+    // Default mode: menu if we have it, otherwise all dishes
+    _DishPickMode mode = (date != null && menuDishes.isNotEmpty)
+        ? _DishPickMode.menuOnly
+        : _DishPickMode.allDishes;
+
+    final searchCtrl = TextEditingController();
+
+    return showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setSB) {
+            final baseList = (mode == _DishPickMode.menuOnly)
+                ? menuDishes
+                : _dishes;
+
+            final q = searchCtrl.text.trim().toLowerCase();
+            final filtered = baseList.where((d) {
+              final name = (d['name'] ?? '').toString().toLowerCase();
+              return q.isEmpty || name.contains(q);
+            }).toList();
+
+            final menuChipLabel = (date == null)
+                ? 'Menu (pick date)'
+                : 'Menu (${_yyyyMmDd(date!)})';
+
+            return AlertDialog(
+              title: Text(title),
+              content: SizedBox(
+                width: 520,
+                height: 450,
+                child: Column(
+                  children: [
+                    Row(
+                      children: [
+                        ChoiceChip(
+                          label: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (mode == _DishPickMode.menuOnly)
+                                const Icon(Icons.check, size: 16),
+                              if (mode == _DishPickMode.menuOnly)
+                                const SizedBox(width: 4),
+                              Text(menuChipLabel),
+                            ],
+                          ),
+                          selected: mode == _DishPickMode.menuOnly,
+                          onSelected: (date == null || menuDishes.isEmpty)
+                              ? null
+                              : (_) =>
+                                    setSB(() => mode = _DishPickMode.menuOnly),
+                        ),
+                        const SizedBox(width: 8),
+                        ChoiceChip(
+                          label: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (mode == _DishPickMode.allDishes)
+                                const Icon(Icons.check, size: 16),
+                              if (mode == _DishPickMode.allDishes)
+                                const SizedBox(width: 4),
+                              const Text('All dishes'),
+                            ],
+                          ),
+                          selected: mode == _DishPickMode.allDishes,
+                          onSelected: (_) =>
+                              setSB(() => mode = _DishPickMode.allDishes),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+
+                    if (date != null &&
+                        mode == _DishPickMode.menuOnly &&
+                        menuDishes.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.only(bottom: 6),
+                        child: Text(
+                          'No dishes found for that date/meal — switch to All dishes.',
+                          style: TextStyle(fontSize: 12, color: Colors.black54),
+                        ),
+                      ),
+
+                    TextField(
+                      controller: searchCtrl,
+                      decoration: const InputDecoration(
+                        prefixIcon: Icon(Icons.search),
+                        hintText: 'Search dish...',
+                      ),
+                      onChanged: (_) => setSB(() {}),
+                    ),
+                    const SizedBox(height: 10),
+
+                    Expanded(
+                      child: filtered.isEmpty
+                          ? const Center(
+                              child: Text(
+                                'No matching dishes',
+                                style: TextStyle(color: Colors.black54),
+                              ),
+                            )
+                          : ListView.builder(
+                              itemCount: filtered.length,
+                              itemBuilder: (_, i) {
+                                final d = filtered[i];
+                                final cal = d['calories'] ?? 0;
+                                final calNum = (cal is num)
+                                    ? cal.toDouble()
+                                    : 0.0;
+
+                                return ListTile(
+                                  title: Text(d['name'] ?? 'Unnamed'),
+                                  subtitle: Text(
+                                    '${calNum.toStringAsFixed(0)} kcal',
+                                  ),
+                                  onTap: () => Navigator.pop(ctx, d),
+                                );
+                              },
+                            ),
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Cancel'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
   // ======================================================
   // HISTORY DISH PICKER (uses today's menu if available)
   // ======================================================
@@ -2242,7 +2767,260 @@ class _DietChartPageState extends State<DietChartPage> {
     });
 
     await _applyHistoryFilter();
-  } // ======================================================
+  }
+
+  // ======================================================
+  // BULK REPLACE (replaces a whole meal for selected clients)
+  // ======================================================
+  Future<void> _openBulkReplaceDialog() async {
+    if (_selected.isEmpty) {
+      _toast('Select at least one client first');
+      return;
+    }
+
+    // Same structure as bulk-assign rows
+    final List<Map<String, dynamic>> rows = [
+      {'meal': 1, 'dishId': null, 'servings': 1, 'preset': 'Normal'},
+    ];
+
+    await showDialog(
+      context: context,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setDlg) {
+            return AlertDialog(
+              title: const Text('Bulk Replace Meal'),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ...rows.asMap().entries.map((entry) {
+                      final index = entry.key;
+                      final row = entry.value;
+
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (rows.length > 1)
+                            Row(
+                              children: [
+                                Text(
+                                  'Dish ${index + 1}',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const Spacer(),
+                                IconButton(
+                                  icon: const Icon(Icons.close),
+                                  tooltip: 'Remove this row',
+                                  onPressed: () => setDlg(() {
+                                    rows.removeAt(index);
+                                  }),
+                                ),
+                              ],
+                            ),
+
+                          DropdownButtonFormField<int>(
+                            value: row['meal'] as int,
+                            decoration: const InputDecoration(
+                              labelText: 'Meal',
+                            ),
+                            items: const [
+                              DropdownMenuItem(value: 1, child: Text('Meal 1')),
+                              DropdownMenuItem(value: 2, child: Text('Meal 2')),
+                              DropdownMenuItem(value: 3, child: Text('Meal 3')),
+                              DropdownMenuItem(
+                                value: 4,
+                                child: Text('Meal 4 / Snack'),
+                              ),
+                            ],
+                            onChanged: (v) {
+                              if (v == null) return;
+                              setDlg(() => row['meal'] = v);
+                            },
+                          ),
+                          const SizedBox(height: 8),
+
+                          InkWell(
+                            onTap: () async {
+                              final mealNum = (row['meal'] as int?) ?? 1;
+                              final picked = await _pickDishForMealDialog(
+                                mealNum,
+                              );
+                              if (picked == null) return;
+
+                              setDlg(() {
+                                row['dishId'] = picked['id'].toString();
+                              });
+                            },
+                            child: InputDecorator(
+                              decoration: const InputDecoration(
+                                labelText: 'Dish',
+                                border: OutlineInputBorder(),
+                              ),
+                              child: Text(() {
+                                final id = row['dishId'] as String?;
+                                if (id == null || id.isEmpty) {
+                                  return 'Tap to choose';
+                                }
+                                final dish = _dishById(id);
+                                if (dish == null || dish.isEmpty) {
+                                  return 'Tap to choose';
+                                }
+                                return (dish['name'] ?? 'Unnamed').toString();
+                              }(), overflow: TextOverflow.ellipsis),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+
+                          TextFormField(
+                            initialValue: (row['servings'] as int).toString(),
+                            decoration: const InputDecoration(
+                              labelText: 'Servings',
+                            ),
+                            keyboardType: TextInputType.number,
+                            onChanged: (v) {
+                              setDlg(() {
+                                row['servings'] = int.tryParse(v) ?? 1;
+                              });
+                            },
+                          ),
+                          const SizedBox(height: 8),
+
+                          DropdownButtonFormField<String>(
+                            value: (row['preset'] ?? 'Normal').toString(),
+                            decoration: const InputDecoration(
+                              labelText: 'Preset / note',
+                            ),
+                            items: _presets
+                                .map(
+                                  (p) => DropdownMenuItem<String>(
+                                    value: p,
+                                    child: Text(p),
+                                  ),
+                                )
+                                .toList(),
+                            onChanged: (v) {
+                              if (v == null) return;
+                              setDlg(() => row['preset'] = v);
+                            },
+                          ),
+                          const Divider(height: 24),
+                        ],
+                      );
+                    }),
+
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton.icon(
+                        icon: const Icon(Icons.add),
+                        label: const Text('Add another dish'),
+                        onPressed: () => setDlg(() {
+                          rows.add({
+                            'meal': 1,
+                            'dishId': null,
+                            'servings': 1,
+                            'preset': 'Normal',
+                          });
+                        }),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Cancel'),
+                ),
+                ElevatedButton.icon(
+                  icon: const Icon(Icons.swap_horiz),
+                  label: const Text('Replace'),
+                  onPressed: () {
+                    final toApply = rows
+                        .where(
+                          (r) => (r['dishId'] as String?)?.isNotEmpty ?? false,
+                        )
+                        .toList();
+
+                    if (toApply.isEmpty) {
+                      _toast('Choose at least one dish');
+                      return;
+                    }
+
+                    Navigator.pop(ctx);
+                    _applyBulkReplaceRows(toApply);
+                  },
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  void _applyBulkReplaceRows(List<Map<String, dynamic>> rows) {
+    if (_selected.isEmpty) return;
+
+    // Group rows by meal number
+    final Map<int, List<_DishEdit>> byMeal = {};
+    for (final r in rows) {
+      final meal = (r['meal'] as int?) ?? 1;
+      final dishId = (r['dishId'] as String?) ?? '';
+      if (dishId.isEmpty) continue;
+
+      final servings = (r['servings'] as int?) ?? 1;
+      final preset = (r['preset'] ?? 'Normal').toString();
+
+      byMeal.putIfAbsent(meal, () => <_DishEdit>[]);
+      byMeal[meal]!.add(
+        _DishEdit(dishId: dishId, servings: servings, preset: preset),
+      );
+    }
+
+    if (byMeal.isEmpty) {
+      _toast('No valid replacement rows');
+      return;
+    }
+
+    setState(() {
+      for (final cid in _selected) {
+        _clientMeals.putIfAbsent(cid, () => {});
+        final meals = _clientMeals[cid]!;
+
+        for (final entry in byMeal.entries) {
+          final meal = entry.key;
+          final newDishes = entry.value;
+
+          meals.putIfAbsent(meal, () => _MealEdit());
+          final mealEdit = meals[meal]!;
+
+          mealEdit.dishes
+            ..clear()
+            ..addAll(
+              newDishes.map(
+                (d) => _DishEdit(
+                  dishId: d.dishId,
+                  servings: d.servings,
+                  preset: d.preset,
+                ),
+              ),
+            );
+        }
+      }
+
+      _dirty = true;
+    });
+
+    _recomputeMenuCounts();
+    _toast(
+      'Replaced ${byMeal.length} meal(s) for ${_selected.length} client(s)',
+    );
+  }
+
+  // ======================================================
 
   // BUILD
   // ======================================================
@@ -2290,6 +3068,16 @@ class _DietChartPageState extends State<DietChartPage> {
           IconButton(
             icon: const Icon(Icons.refresh, color: Colors.black),
             onPressed: _loadAll,
+          ),
+          IconButton(
+            icon: const Icon(Icons.logout, color: Colors.black),
+            tooltip: 'Logout',
+            onPressed: _confirmLogout,
+          ),
+          IconButton(
+            icon: const Icon(Icons.unfold_less, color: Colors.black),
+            tooltip: 'Collapse all client cards',
+            onPressed: _expanded.isEmpty ? null : _collapseAllClients,
           ),
         ],
 
@@ -2390,15 +3178,36 @@ class _DietChartPageState extends State<DietChartPage> {
                       icon: const Icon(Icons.select_all),
                       label: const Text('Select All'),
                       onPressed: () {
+                        // Capture first (important when selection-filter is active)
+                        final ids = _filteredClients
+                            .map((c) => c['id'].toString())
+                            .toList();
+
                         setState(() {
-                          _selected.clear();
-                          _selected.addAll(
-                            _filteredClients.map((c) => c['id'].toString()),
-                          );
+                          _selected
+                            ..clear()
+                            ..addAll(ids);
+
+                          // If user was viewing "Unselected only", flip so they can see the result
+                          if (_selectionFilter ==
+                              _SelectionFilter.unselectedOnly) {
+                            _selectionFilter = _SelectionFilter.selectedOnly;
+                          }
                         });
                       },
                     ),
 
+                    const SizedBox(width: 4),
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.flip_to_back),
+                      label: const Text('Select Remaining'),
+                      onPressed: _selectRemainingClients,
+                    ),
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.check_box_outline_blank),
+                      label: const Text('Unselect All'),
+                      onPressed: _selected.isEmpty ? null : _unselectAllClients,
+                    ),
                     const SizedBox(width: 4),
 
                     ElevatedButton.icon(
@@ -2410,13 +3219,16 @@ class _DietChartPageState extends State<DietChartPage> {
                           _historyClientIds.clear();
                           _historyDishIds.clear();
                           _historyDate = null;
+                          _historyMealNumber = null; // ✅ NEW
                           _historyShowNonReceivers = false;
                           _historyMatchAllDishes =
                               true; // ✅ reset to AND default
+
+                          // ✅ Optional but recommended: reset selection view to All so you don't end up with an empty list
+                          _selectionFilter = _SelectionFilter.all;
                         });
                       },
                     ),
-
                     const SizedBox(width: 4),
 
                     ElevatedButton.icon(
@@ -2447,6 +3259,61 @@ class _DietChartPageState extends State<DietChartPage> {
                       selectedColor: Colors.red.shade50,
                       onSelected: (v) => setState(() => _alertFilterOnly = v),
                     ),
+
+                    const SizedBox(width: 16),
+
+                    // ⭐ NEW: Selection view filter (All / Selected / Unselected)
+                    Expanded(
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Text(
+                              'View:',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+
+                            ChoiceChip(
+                              label: const Text('All'),
+                              selected:
+                                  _selectionFilter == _SelectionFilter.all,
+                              onSelected: (_) => setState(
+                                () => _selectionFilter = _SelectionFilter.all,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+
+                            ChoiceChip(
+                              label: Text('Selected (${_selected.length})'),
+                              selected:
+                                  _selectionFilter ==
+                                  _SelectionFilter.selectedOnly,
+                              onSelected: (_) => setState(
+                                () => _selectionFilter =
+                                    _SelectionFilter.selectedOnly,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+
+                            ChoiceChip(
+                              label: const Text('Unselected'),
+                              selected:
+                                  _selectionFilter ==
+                                  _SelectionFilter.unselectedOnly,
+                              onSelected: (_) => setState(
+                                () => _selectionFilter =
+                                    _SelectionFilter.unselectedOnly,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
                   ],
                 ),
               ],
@@ -2464,7 +3331,6 @@ class _DietChartPageState extends State<DietChartPage> {
                   padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
                   child: Row(
                     children: [
-                      // Bulk ASSIGN
                       ElevatedButton.icon(
                         icon: const Icon(Icons.playlist_add),
                         label: const Text('Assign Dish'),
@@ -2472,7 +3338,13 @@ class _DietChartPageState extends State<DietChartPage> {
                       ),
                       const SizedBox(width: 8),
 
-                      // Bulk REMOVE
+                      OutlinedButton.icon(
+                        icon: const Icon(Icons.swap_horiz),
+                        label: const Text('Replace Dish'),
+                        onPressed: _openBulkReplaceDialog,
+                      ),
+                      const SizedBox(width: 8),
+
                       OutlinedButton.icon(
                         icon: const Icon(Icons.delete_sweep),
                         label: const Text('Remove Dish'),
@@ -2502,7 +3374,6 @@ class _DietChartPageState extends State<DietChartPage> {
 
                       const Spacer(),
 
-                      // live selection count
                       if (_selected.isNotEmpty)
                         Text(
                           '${_selected.length} selected',
@@ -2514,9 +3385,7 @@ class _DietChartPageState extends State<DietChartPage> {
                         ),
                     ],
                   ),
-                ),
-
-                // ⭐ TODAY'S MENU BAR – ALSO FIXED
+                ), // ⭐ TODAY'S MENU BAR – ALSO FIXED
                 _buildTodayMenuBar(),
                 const SizedBox(height: 4),
 
@@ -2540,10 +3409,141 @@ class _DietChartPageState extends State<DietChartPage> {
   // TODAY'S MENU BAR (in-memory list of dishes + counts)
   // ======================================================
   Widget _buildTodayMenuBar() {
-    // Build list of dish maps for menu IDs
-    final menuDishes = _dishes
-        .where((d) => _dayMenuDishIds.contains(d['id'].toString()))
-        .toList();
+    List<Map<String, dynamic>> _menuDishesForMeal(int meal) {
+      final ids = _dayMenuDishIdsByMeal[meal] ?? const <String>{};
+
+      final list = _dishes
+          .where((d) => ids.contains(d['id'].toString()))
+          .toList();
+
+      list.sort(
+        (a, b) => (a['name'] ?? '').toString().toLowerCase().compareTo(
+          (b['name'] ?? '').toString().toLowerCase(),
+        ),
+      );
+
+      return list;
+    }
+
+    Future<void> _addDishToMeal(int meal) async {
+      final picked = await _pickDishDialog(); // full list (menu building)
+      if (picked == null) return;
+
+      final dishId = picked['id'].toString();
+      final dateStr = _yyyyMmDd(_selectedDate);
+
+      // Persist (meal_number should exist in DB)
+      try {
+        await _sb.from('day_menus').upsert({
+          'plan_date': dateStr,
+          'dish_id': dishId,
+          'meal_number': meal,
+          'servings': _dayMenuCounts[dishId] ?? 0,
+        }, onConflict: 'plan_date,dish_id');
+      } catch (e) {
+        // Fallback if meal_number doesn't exist yet
+        await _sb.from('day_menus').upsert({
+          'plan_date': dateStr,
+          'dish_id': dishId,
+          'servings': _dayMenuCounts[dishId] ?? 0,
+        }, onConflict: 'plan_date,dish_id');
+      }
+
+      setState(() {
+        // A dish can live in only ONE meal column
+        for (int m = 1; m <= 4; m++) {
+          _dayMenuDishIdsByMeal[m]!.remove(dishId);
+        }
+        _dayMenuDishIdsByMeal[meal]!.add(dishId);
+
+        _syncDayMenuUnionFromMeals();
+        _dayMenuCounts.putIfAbsent(dishId, () => 0);
+      });
+
+      _recomputeMenuCounts();
+    }
+
+    Widget _mealBox(int meal) {
+      final menuDishes = _menuDishesForMeal(meal);
+
+      return Container(
+        width: 260,
+        margin: const EdgeInsets.only(right: 10),
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: Colors.grey.shade50,
+          border: Border.all(color: Colors.black12),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Text(
+                  _menuMealLabel(meal),
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 12,
+                  ),
+                ),
+                const Spacer(),
+                IconButton(
+                  icon: const Icon(Icons.add, size: 18),
+                  tooltip: 'Add dish to ${_menuMealLabel(meal)}',
+                  onPressed: () => _addDishToMeal(meal),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            if (menuDishes.isEmpty)
+              const Text(
+                'No dishes',
+                style: TextStyle(fontSize: 11, color: Colors.black54),
+              )
+            else
+              Wrap(
+                spacing: 8,
+                runSpacing: -4,
+                children: menuDishes.map((d) {
+                  final dishId = d['id'].toString();
+                  final name = (d['name'] ?? 'Unnamed').toString();
+                  final count = _dayMenuCounts[dishId] ?? 0;
+
+                  return InputChip(
+                    label: Text(
+                      count > 0 ? '$name  ×$count' : name,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: count > 0
+                            ? FontWeight.w600
+                            : FontWeight.w400,
+                      ),
+                    ),
+                    onDeleted: () async {
+                      final dateStr = _yyyyMmDd(_selectedDate);
+
+                      await _sb
+                          .from('day_menus')
+                          .delete()
+                          .eq('plan_date', dateStr)
+                          .eq('dish_id', dishId);
+
+                      setState(() {
+                        _dayMenuDishIdsByMeal[meal]!.remove(dishId);
+                        _syncDayMenuUnionFromMeals();
+                        _dayMenuCounts.remove(dishId);
+                      });
+                    },
+                  );
+                }).toList(),
+              ),
+          ],
+        ),
+      );
+    }
+
+    final totalMenuDishes = _dayMenuDishIds.length;
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
@@ -2557,89 +3557,28 @@ class _DietChartPageState extends State<DietChartPage> {
                 style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
               ),
               const SizedBox(width: 8),
-              if (menuDishes.isNotEmpty)
-                Text(
-                  '(${menuDishes.length} dishes)',
-                  style: const TextStyle(fontSize: 12, color: Colors.black54),
-                ),
+              Text(
+                '($totalMenuDishes dishes)',
+                style: const TextStyle(fontSize: 12, color: Colors.black54),
+              ),
               const Spacer(),
-              TextButton.icon(
-                icon: const Icon(Icons.add, size: 18),
-                label: const Text('Add dish'),
-                onPressed: () async {
-                  final picked = await _pickDishDialog();
-                  if (picked != null) {
-                    final dishId = picked['id'].toString();
-                    final dateStr = _selectedDate.toIso8601String().substring(
-                      0,
-                      10,
-                    );
-
-                    // Add to day_menus with servings initially = 0
-                    await _sb.from('day_menus').upsert({
-                      'plan_date': dateStr,
-                      'dish_id': dishId,
-                      'servings': 0,
-                    }, onConflict: 'plan_date,dish_id');
-
-                    setState(() {
-                      _dayMenuDishIds.add(dishId);
-                      _dayMenuCounts[dishId] = 0; // initialize
-                    });
-                  }
-                },
+              const Text(
+                'Use + in each meal box',
+                style: TextStyle(fontSize: 11, color: Colors.black54),
               ),
             ],
           ),
-          const SizedBox(height: 4),
-          if (menuDishes.isEmpty)
-            const Text(
-              'No dishes selected. You can still assign any dish, '
-              'or add dishes here to focus today\'s menu.',
-              style: TextStyle(fontSize: 11, color: Colors.black54),
-            )
-          else
-            Wrap(
-              spacing: 8,
-              runSpacing: -4,
-              children: menuDishes.map((d) {
-                final dishId = d['id'].toString();
-                final name = (d['name'] ?? 'Unnamed').toString();
-                final count = _dayMenuCounts[dishId] ?? 0;
-
-                return InputChip(
-                  label: Text(
-                    count > 0 ? '$name  ×$count' : name,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: count > 0 ? FontWeight.w600 : FontWeight.w400,
-                    ),
-                  ),
-                  onDeleted: () async {
-                    final dateStr = _selectedDate.toIso8601String().substring(
-                      0,
-                      10,
-                    );
-
-                    await _sb
-                        .from('day_menus')
-                        .delete()
-                        .eq('plan_date', dateStr)
-                        .eq('dish_id', dishId);
-
-                    setState(() {
-                      _dayMenuDishIds.remove(dishId);
-                      _dayMenuCounts.remove(dishId);
-                    });
-                  },
-                );
-              }).toList(),
+          const SizedBox(height: 6),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [_mealBox(1), _mealBox(2), _mealBox(3), _mealBox(4)],
             ),
+          ),
         ],
       ),
     );
-  }
-  // ======================================================
+  } // ======================================================
   // ALERT HELPERS – per‑client summary of “bad” dishes
   // ======================================================
 
@@ -3189,31 +4128,31 @@ class _DietChartPageState extends State<DietChartPage> {
                       _collapsedMealsPreview(id),
                     const SizedBox(height: 4),
 
-                    // 🔔 Per‑client alert summary ...                    if (hasAlerts)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 4),
-                      child: Row(
-                        children: [
-                          Icon(
-                            Icons.warning_amber_rounded,
-                            size: 16,
-                            color: Colors.red.shade700,
-                          ),
-                          const SizedBox(width: 4),
-                          Expanded(
-                            child: Text(
-                              _alertSummaryText(alertsByMeal),
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: Colors.red.shade700,
-                                fontWeight: FontWeight.w600,
+                    // 🔔 Per‑client alert summary ...
+                    if (hasAlerts)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 4),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.warning_amber_rounded,
+                              size: 16,
+                              color: Colors.red.shade700,
+                            ),
+                            const SizedBox(width: 4),
+                            Expanded(
+                              child: Text(
+                                _alertSummaryText(alertsByMeal),
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Colors.red.shade700,
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
-                    ),
-
                     // Daily totals row
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -3527,6 +4466,34 @@ class _DietChartPageState extends State<DietChartPage> {
     );
   }
 
+  void _syncDayMenuUnionFromMeals() {
+    _dayMenuDishIds
+      ..clear()
+      ..addAll(_dayMenuDishIdsByMeal.values.expand((s) => s));
+  }
+
+  int _menuMealForDishId(String dishId) {
+    for (final e in _dayMenuDishIdsByMeal.entries) {
+      if (e.value.contains(dishId)) return e.key;
+    }
+    return 1;
+  }
+
+  String _menuMealLabel(int meal) {
+    switch (meal) {
+      case 1:
+        return 'Meal 1';
+      case 2:
+        return 'Meal 2';
+      case 3:
+        return 'Meal 3';
+      case 4:
+        return 'Meal 4 / Snack';
+      default:
+        return 'Meal $meal';
+    }
+  }
+
   // ======================================================
   // RECOMPUTE MENU DISH COUNTS FROM _clientMeals
   // ======================================================
@@ -3560,10 +4527,10 @@ class _DietChartPageState extends State<DietChartPage> {
       return {
         'plan_date': dateStr,
         'dish_id': dishId,
+        'meal_number': _menuMealForDishId(dishId),
         'servings': counts[dishId] ?? 0,
       };
     }).toList();
-
     try {
       await _sb
           .from('day_menus')
@@ -3725,7 +4692,7 @@ class _DietChartPageState extends State<DietChartPage> {
               flex: 4,
               child: InkWell(
                 onTap: () async {
-                  final picked = await _pickDishDialog();
+                  final picked = await _pickDishForMealDialog(meal);
                   if (picked != null) {
                     final newDishId = picked['id'].toString();
 
@@ -3733,6 +4700,7 @@ class _DietChartPageState extends State<DietChartPage> {
                       _clientMeals[cid]![meal]!.dishes[index] = dish.copyWith(
                         dishId: newDishId,
                       );
+                      _dirty = true;
 
                       _recomputeMenuCounts();
                     });

@@ -361,22 +361,27 @@ class _AvatarMenu extends StatelessWidget {
       ),
     );
 
-    if (adminPreview) {
-      return Padding(padding: const EdgeInsets.only(right: 8), child: avatar);
-    }
-
     return Padding(
       padding: const EdgeInsets.only(right: 8),
       child: PopupMenuButton<String>(
         tooltip: 'Account',
         position: PopupMenuPosition.under,
         onSelected: (value) async {
+          if (value == 'exit_preview') {
+            Navigator.pop(context); // go back to admin
+            return;
+          }
           if (value == 'logout') {
             await onLogout();
           }
         },
-        itemBuilder: (_) => const [
-          PopupMenuItem(value: 'logout', child: Text('Logout')),
+        itemBuilder: (_) => [
+          if (adminPreview)
+            const PopupMenuItem(
+              value: 'exit_preview',
+              child: Text('Exit preview'),
+            ),
+          const PopupMenuItem(value: 'logout', child: Text('Logout')),
         ],
         child: avatar,
       ),

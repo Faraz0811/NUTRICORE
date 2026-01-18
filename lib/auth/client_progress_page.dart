@@ -19,10 +19,35 @@ class _ClientProgressPageState extends State<ClientProgressPage> {
   String? _error;
   List<Map<String, dynamic>> _rows = [];
 
+  // DB entry_type values you already use
+  static const String _typeCheckin = 'checkin';
+  static const String _typeCheat = 'cheat_meal';
+  static const String _typeSkipped = 'skipped_meal';
+  static const String _typeNote = 'note';
+
+  // We'll store Off Days as a "note" with a predictable prefix (no SQL changes needed)
+  static const String _offDaysPrefix = 'OFF_DAYS:';
+
   String _fmt(DateTime dt) {
     final d = dt.toLocal();
     return '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')} '
         '${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
+  }
+
+  String _fmtDate(DateTime d) {
+    final x = d.toLocal();
+    return '${x.year}-${x.month.toString().padLeft(2, '0')}-${x.day.toString().padLeft(2, '0')}';
+  }
+
+  double? _num(String s) {
+    final t = s.trim();
+    if (t.isEmpty) return null;
+    return double.tryParse(t.replaceAll(',', '.'));
+  }
+
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
   @override
@@ -53,23 +78,26 @@ class _ClientProgressPageState extends State<ClientProgressPage> {
     }
   }
 
-  Future<void> _addEntry() async {
-    String entryType = 'checkin';
+  Future<void> _insertEntry(Map<String, dynamic> payload) async {
+    try {
+      await _sb.from('client_progress_entries').insert(payload);
+      await _load();
+    } catch (e) {
+      _toast('Save failed: $e');
+    }
+  }
+
+  // ------------------------------------------------------------
+  // Dialogs (3 quick actions)
+  // ------------------------------------------------------------
+
+  Future<void> _openCheckinDialog() async {
     DateTime entryAt = DateTime.now();
 
     final wCtrl = TextEditingController();
     final bfCtrl = TextEditingController();
     final mmCtrl = TextEditingController();
-    final cheatCtrl = TextEditingController();
-    final skippedCtrl = TextEditingController();
-    String? skippedSlot;
     final notesCtrl = TextEditingController();
-
-    double? _num(String s) {
-      final t = s.trim();
-      if (t.isEmpty) return null;
-      return double.tryParse(t.replaceAll(',', '.'));
-    }
 
     Future<void> pickDateTime(StateSetter setDlg) async {
       final pickedDate = await showDatePicker(
@@ -100,31 +128,156 @@ class _ClientProgressPageState extends State<ClientProgressPage> {
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDlg) => AlertDialog(
-          title: const Text('Add progress entry'),
+          title: const Text('Add check-in'),
           content: SizedBox(
-            width: 480,
+            width: 520,
             child: SingleChildScrollView(
               child: Column(
                 children: [
-                  DropdownButtonFormField<String>(
-                    value: entryType,
-                    decoration: const InputDecoration(labelText: 'Type'),
-                    items: const [
-                      DropdownMenuItem(
-                        value: 'checkin',
-                        child: Text('Check-in (weight/body fat/etc)'),
+                  Row(
+                    children: [
+                      Expanded(child: Text('Entry time: ${_fmt(entryAt)}')),
+                      TextButton.icon(
+                        onPressed: () => pickDateTime(setDlg),
+                        icon: const Icon(Icons.date_range),
+                        label: const Text('Pick'),
                       ),
-                      DropdownMenuItem(
-                        value: 'cheat_meal',
-                        child: Text('Cheat meal'),
-                      ),
-                      DropdownMenuItem(
-                        value: 'skipped_meal',
-                        child: Text('Skipped meal'),
-                      ),
-                      DropdownMenuItem(value: 'note', child: Text('Note')),
                     ],
-                    onChanged: (v) => setDlg(() => entryType = v ?? 'checkin'),
+                  ),
+                  const Divider(height: 24),
+                  TextField(
+                    controller: wCtrl,
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                    decoration: const InputDecoration(
+                      labelText: 'Weight (kg) — optional',
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: bfCtrl,
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                    decoration: const InputDecoration(
+                      labelText: 'Body fat % — optional',
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: mmCtrl,
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                    decoration: const InputDecoration(
+                      labelText: 'Muscle mass (kg) — optional',
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: notesCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Notes — optional',
+                    ),
+                    maxLines: 2,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Save'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final payload = <String, dynamic>{
+      'client_id': widget.clientId,
+      'entry_at': entryAt.toIso8601String(),
+      'entry_type': _typeCheckin,
+      'weight_kg': _num(wCtrl.text),
+      'body_fat_percent': _num(bfCtrl.text),
+      'muscle_mass_kg': _num(mmCtrl.text),
+      'notes': notesCtrl.text.trim().isEmpty ? null : notesCtrl.text.trim(),
+    };
+
+    wCtrl.dispose();
+    bfCtrl.dispose();
+    mmCtrl.dispose();
+    notesCtrl.dispose();
+
+    if (ok != true) return;
+    await _insertEntry(payload);
+  }
+
+  Future<void> _openCheatOrSkippedDialog() async {
+    String mode = _typeCheat; // cheat_meal or skipped_meal
+    DateTime entryAt = DateTime.now();
+
+    final cheatCtrl = TextEditingController();
+    final skippedCtrl = TextEditingController();
+    String? skippedSlot;
+    final notesCtrl = TextEditingController();
+
+    Future<void> pickDateTime(StateSetter setDlg) async {
+      final pickedDate = await showDatePicker(
+        context: context,
+        initialDate: entryAt,
+        firstDate: DateTime(2020),
+        lastDate: DateTime(2035),
+      );
+      if (pickedDate == null) return;
+
+      final pickedTime = await showTimePicker(
+        context: context,
+        initialTime: TimeOfDay.fromDateTime(entryAt),
+      );
+
+      final dt = DateTime(
+        pickedDate.year,
+        pickedDate.month,
+        pickedDate.day,
+        pickedTime?.hour ?? entryAt.hour,
+        pickedTime?.minute ?? entryAt.minute,
+      );
+
+      setDlg(() => entryAt = dt);
+    }
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: const Text('Log cheat / skipped meal'),
+          content: SizedBox(
+            width: 560,
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Wrap(
+                    spacing: 10,
+                    children: [
+                      ChoiceChip(
+                        label: const Text('Cheat meal'),
+                        selected: mode == _typeCheat,
+                        onSelected: (_) => setDlg(() => mode = _typeCheat),
+                      ),
+                      ChoiceChip(
+                        label: const Text('Skipped meal'),
+                        selected: mode == _typeSkipped,
+                        onSelected: (_) => setDlg(() => mode = _typeSkipped),
+                      ),
+                    ],
                   ),
                   const SizedBox(height: 10),
                   Row(
@@ -138,38 +291,15 @@ class _ClientProgressPageState extends State<ClientProgressPage> {
                     ],
                   ),
                   const Divider(height: 24),
-
-                  if (entryType == 'checkin') ...[
+                  if (mode == _typeCheat) ...[
                     TextField(
-                      controller: wCtrl,
-                      keyboardType: const TextInputType.numberWithOptions(
-                        decimal: true,
-                      ),
+                      controller: cheatCtrl,
                       decoration: const InputDecoration(
-                        labelText: 'Weight (kg) — optional',
+                        labelText: 'What did you eat? (details)',
                       ),
+                      maxLines: 3,
                     ),
-                    const SizedBox(height: 8),
-                    TextField(
-                      controller: bfCtrl,
-                      keyboardType: const TextInputType.numberWithOptions(
-                        decimal: true,
-                      ),
-                      decoration: const InputDecoration(
-                        labelText: 'Body fat % — optional',
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    TextField(
-                      controller: mmCtrl,
-                      keyboardType: const TextInputType.numberWithOptions(
-                        decimal: true,
-                      ),
-                      decoration: const InputDecoration(
-                        labelText: 'Muscle mass (kg) — optional',
-                      ),
-                    ),
-                    const SizedBox(height: 8),
+                    const SizedBox(height: 10),
                     TextField(
                       controller: notesCtrl,
                       decoration: const InputDecoration(
@@ -178,18 +308,7 @@ class _ClientProgressPageState extends State<ClientProgressPage> {
                       maxLines: 2,
                     ),
                   ],
-
-                  if (entryType == 'cheat_meal') ...[
-                    TextField(
-                      controller: cheatCtrl,
-                      decoration: const InputDecoration(
-                        labelText: 'Cheat meal details',
-                      ),
-                      maxLines: 3,
-                    ),
-                  ],
-
-                  if (entryType == 'skipped_meal') ...[
+                  if (mode == _typeSkipped) ...[
                     DropdownButtonFormField<String?>(
                       value: skippedSlot,
                       decoration: const InputDecoration(
@@ -219,7 +338,7 @@ class _ClientProgressPageState extends State<ClientProgressPage> {
                       ],
                       onChanged: (v) => setDlg(() => skippedSlot = v),
                     ),
-                    const SizedBox(height: 8),
+                    const SizedBox(height: 10),
                     TextField(
                       controller: skippedCtrl,
                       decoration: const InputDecoration(
@@ -227,13 +346,13 @@ class _ClientProgressPageState extends State<ClientProgressPage> {
                       ),
                       maxLines: 2,
                     ),
-                  ],
-
-                  if (entryType == 'note') ...[
+                    const SizedBox(height: 10),
                     TextField(
                       controller: notesCtrl,
-                      decoration: const InputDecoration(labelText: 'Note'),
-                      maxLines: 3,
+                      decoration: const InputDecoration(
+                        labelText: 'Notes — optional',
+                      ),
+                      maxLines: 2,
                     ),
                   ],
                 ],
@@ -254,34 +373,288 @@ class _ClientProgressPageState extends State<ClientProgressPage> {
       ),
     );
 
-    if (ok != true) return;
-
     final payload = <String, dynamic>{
       'client_id': widget.clientId,
       'entry_at': entryAt.toIso8601String(),
-      'entry_type': entryType,
-      'weight_kg': _num(wCtrl.text),
-      'body_fat_percent': _num(bfCtrl.text),
-      'muscle_mass_kg': _num(mmCtrl.text),
-      'cheat_meal': cheatCtrl.text.trim().isEmpty
-          ? null
-          : cheatCtrl.text.trim(),
-      'skipped_meal': skippedCtrl.text.trim().isEmpty
-          ? null
-          : skippedCtrl.text.trim(),
-      'skipped_meal_slot': skippedSlot,
+      'entry_type': mode,
+      'cheat_meal': mode == _typeCheat && cheatCtrl.text.trim().isNotEmpty
+          ? cheatCtrl.text.trim()
+          : null,
+      'skipped_meal': mode == _typeSkipped && skippedCtrl.text.trim().isNotEmpty
+          ? skippedCtrl.text.trim()
+          : null,
+      'skipped_meal_slot': mode == _typeSkipped ? skippedSlot : null,
       'notes': notesCtrl.text.trim().isEmpty ? null : notesCtrl.text.trim(),
     };
 
-    try {
-      await _sb.from('client_progress_entries').insert(payload);
-      await _load();
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Save failed: $e')));
+    cheatCtrl.dispose();
+    skippedCtrl.dispose();
+    notesCtrl.dispose();
+
+    if (ok != true) return;
+    await _insertEntry(payload);
+  }
+
+  Future<void> _openOffDaysDialog() async {
+    DateTime from = DateTime.now();
+    DateTime to = DateTime.now();
+    final reasonCtrl = TextEditingController();
+
+    Future<void> pickFrom(StateSetter setDlg) async {
+      final picked = await showDatePicker(
+        context: context,
+        initialDate: from,
+        firstDate: DateTime(2020),
+        lastDate: DateTime(2035),
+      );
+      if (picked == null) return;
+      setDlg(() {
+        from = picked;
+        if (to.isBefore(from)) to = from;
+      });
     }
+
+    Future<void> pickTo(StateSetter setDlg) async {
+      final picked = await showDatePicker(
+        context: context,
+        initialDate: to.isBefore(from) ? from : to,
+        firstDate: from,
+        lastDate: DateTime(2035),
+      );
+      if (picked == null) return;
+      setDlg(() => to = picked);
+    }
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: const Text('Add off days'),
+          content: SizedBox(
+            width: 560,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Expanded(child: Text('From: ${_fmtDate(from)}')),
+                    TextButton.icon(
+                      onPressed: () => pickFrom(setDlg),
+                      icon: const Icon(Icons.date_range),
+                      label: const Text('Pick'),
+                    ),
+                  ],
+                ),
+                Row(
+                  children: [
+                    Expanded(child: Text('To: ${_fmtDate(to)}')),
+                    TextButton.icon(
+                      onPressed: () => pickTo(setDlg),
+                      icon: const Icon(Icons.date_range),
+                      label: const Text('Pick'),
+                    ),
+                  ],
+                ),
+                const Divider(height: 24),
+                TextField(
+                  controller: reasonCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Reason / notes (optional)',
+                  ),
+                  maxLines: 2,
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Save'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final reason = reasonCtrl.text.trim();
+    reasonCtrl.dispose();
+
+    if (ok != true) return;
+
+    // Store as a normal "note" entry (no SQL changes needed)
+    final range = '${_fmtDate(from)} → ${_fmtDate(to)}';
+    final noteText = reason.isEmpty
+        ? '$_offDaysPrefix $range'
+        : '$_offDaysPrefix $range\nReason: $reason';
+
+    // Put entry_at at noon of the "from" day (sorts nicely by start date)
+    final entryAt = DateTime(from.year, from.month, from.day, 12, 0);
+
+    await _insertEntry({
+      'client_id': widget.clientId,
+      'entry_at': entryAt.toIso8601String(),
+      'entry_type': _typeNote,
+      'notes': noteText,
+    });
+  }
+
+  Future<void> _openAddMenuSheet() async {
+    if (!mounted) return;
+    await showModalBottomSheet(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.monitor_weight_outlined),
+              title: const Text('Add check-in'),
+              subtitle: const Text('Weight, body fat, muscle mass'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _openCheckinDialog();
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.fastfood_outlined),
+              title: const Text('Cheat / skipped meal'),
+              subtitle: const Text('Log deviations from the plan'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _openCheatOrSkippedDialog();
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.event_busy_outlined),
+              title: const Text('Off days'),
+              subtitle: const Text('Select a date range'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _openOffDaysDialog();
+              },
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ------------------------------------------------------------
+  // UI
+  // ------------------------------------------------------------
+
+  Widget _hero() {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: Colors.deepPurple.withOpacity(0.14)),
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Colors.deepPurple.withOpacity(0.08), Colors.white],
+        ),
+      ),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: Colors.deepPurple.withOpacity(0.12),
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Icon(Icons.trending_up, color: Colors.deepPurple.shade700),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Text(
+              'Log check-ins, cheat meals, skipped meals, and off days.\n'
+              'Your coach can review this to adjust your plan.',
+              style: const TextStyle(fontSize: 13, color: Colors.black54),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Color _accentForType(String type, {required bool offDays}) {
+    if (offDays) return Colors.deepPurple;
+    if (type == _typeCheckin) return Colors.green;
+    if (type == _typeCheat) return Colors.orange;
+    if (type == _typeSkipped) return Colors.blue;
+    return Colors.grey;
+  }
+
+  IconData _iconForType(String type, {required bool offDays}) {
+    if (offDays) return Icons.event_busy_outlined;
+    if (type == _typeCheckin) return Icons.monitor_weight_outlined;
+    if (type == _typeCheat) return Icons.fastfood_outlined;
+    if (type == _typeSkipped) return Icons.no_meals_outlined;
+    return Icons.note_outlined;
+  }
+
+  Widget _entryCard(Map<String, dynamic> r) {
+    final type = (r['entry_type'] ?? '').toString();
+    final when = DateTime.tryParse(
+      (r['entry_at'] ?? '').toString(),
+    ); // timestamp
+    final notes = (r['notes'] ?? '').toString().trim();
+
+    final isOffDays = type == _typeNote && notes.startsWith(_offDaysPrefix);
+
+    String title;
+    String subtitle = '';
+
+    if (type == _typeCheckin) {
+      title = 'Check-in';
+      subtitle =
+          'Weight: ${r['weight_kg'] ?? '-'} kg • '
+          'Body fat: ${r['body_fat_percent'] ?? '-'}% • '
+          'Muscle: ${r['muscle_mass_kg'] ?? '-'} kg';
+      if (notes.isNotEmpty) subtitle += '\nNotes: $notes';
+    } else if (type == _typeCheat) {
+      title = 'Cheat meal';
+      subtitle = (r['cheat_meal'] ?? '').toString().trim();
+      if (notes.isNotEmpty) subtitle += (subtitle.isEmpty ? '' : '\n') + notes;
+    } else if (type == _typeSkipped) {
+      title = 'Skipped meal';
+      final slot = (r['skipped_meal_slot'] ?? '').toString().trim();
+      final txt = (r['skipped_meal'] ?? '').toString().trim();
+      subtitle = '${slot.isEmpty ? '' : 'Slot: $slot • '}$txt';
+      if (notes.isNotEmpty) subtitle += (subtitle.isEmpty ? '' : '\n') + notes;
+    } else if (isOffDays) {
+      title = 'Off days';
+      subtitle = notes.substring(_offDaysPrefix.length).trim();
+    } else {
+      title = 'Note';
+      subtitle = notes;
+    }
+
+    final accent = _accentForType(type, offDays: isOffDays);
+    final icon = _iconForType(type, offDays: isOffDays);
+
+    return Card(
+      child: ListTile(
+        leading: Container(
+          width: 42,
+          height: 42,
+          decoration: BoxDecoration(
+            color: accent.withOpacity(0.12),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Icon(icon, color: accent),
+        ),
+        title: Text('${title}${when == null ? '' : ' • ${_fmt(when)}'}'),
+        subtitle: subtitle.trim().isEmpty ? null : Text(subtitle),
+      ),
+    );
   }
 
   @override
@@ -296,60 +669,212 @@ class _ClientProgressPageState extends State<ClientProgressPage> {
         title: Text(title),
         actions: [
           IconButton(icon: const Icon(Icons.refresh), onPressed: _load),
-          IconButton(icon: const Icon(Icons.add), onPressed: _addEntry),
         ],
+      ),
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: _openAddMenuSheet,
+        icon: const Icon(Icons.add),
+        label: const Text('Add'),
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _error != null
           ? Center(child: Text(_error!))
-          : _rows.isEmpty
-          ? const Center(
-              child: Text('No progress entries yet. Tap + to add one.'),
-            )
-          : ListView.separated(
-              padding: const EdgeInsets.all(12),
-              itemCount: _rows.length,
-              separatorBuilder: (_, __) => const SizedBox(height: 8),
-              itemBuilder: (_, i) {
-                final r = _rows[i];
-                final type = (r['entry_type'] ?? '').toString();
-                final when = DateTime.tryParse(
-                  (r['entry_at'] ?? '').toString(),
-                );
+          : LayoutBuilder(
+              builder: (context, constraints) {
+                final maxW = constraints.maxWidth;
+                final cols = maxW >= 1050 ? 3 : (maxW >= 700 ? 2 : 1);
+                const spacing = 16.0;
+                final cardW = cols == 1
+                    ? maxW
+                    : ((maxW - (spacing * (cols - 1))) / cols);
 
-                String title;
-                String subtitle = '';
+                return ListView(
+                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 90),
+                  children: [
+                    _hero(),
+                    const SizedBox(height: 18),
 
-                if (type == 'checkin') {
-                  title = 'Check-in';
-                  subtitle =
-                      'Weight: ${r['weight_kg'] ?? '-'} kg • '
-                      'Body fat: ${r['body_fat_percent'] ?? '-'}% • '
-                      'Muscle: ${r['muscle_mass_kg'] ?? '-'} kg';
-                  final n = (r['notes'] ?? '').toString().trim();
-                  if (n.isNotEmpty) subtitle += '\nNotes: $n';
-                } else if (type == 'cheat_meal') {
-                  title = 'Cheat meal';
-                  subtitle = (r['cheat_meal'] ?? '').toString();
-                } else if (type == 'skipped_meal') {
-                  title = 'Skipped meal';
-                  final slot = (r['skipped_meal_slot'] ?? '').toString();
-                  final txt = (r['skipped_meal'] ?? '').toString();
-                  subtitle = '${slot.isEmpty ? '' : 'Slot: $slot • '}$txt';
-                } else {
-                  title = 'Note';
-                  subtitle = (r['notes'] ?? '').toString();
-                }
+                    const Text(
+                      'QUICK ADD',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: Colors.black54,
+                        letterSpacing: 1.1,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
 
-                return Card(
-                  child: ListTile(
-                    title: Text('$title • ${when == null ? '' : _fmt(when)}'),
-                    subtitle: subtitle.trim().isEmpty ? null : Text(subtitle),
-                  ),
+                    Wrap(
+                      spacing: spacing,
+                      runSpacing: spacing,
+                      children: [
+                        SizedBox(
+                          width: cardW,
+                          child: _QuickActionCard(
+                            icon: Icons.monitor_weight_outlined,
+                            title: 'Body stats',
+                            subtitle: 'Weight, body fat, muscle mass',
+                            accent: Colors.green,
+                            onTap: _openCheckinDialog,
+                          ),
+                        ),
+                        SizedBox(
+                          width: cardW,
+                          child: _QuickActionCard(
+                            icon: Icons.fastfood_outlined,
+                            title: 'Cheat / Skipped',
+                            subtitle: 'Log deviations from the plan',
+                            accent: Colors.orange,
+                            onTap: _openCheatOrSkippedDialog,
+                          ),
+                        ),
+                        SizedBox(
+                          width: cardW,
+                          child: _QuickActionCard(
+                            icon: Icons.event_busy_outlined,
+                            title: 'Off days',
+                            subtitle: 'Select a date range',
+                            accent: Colors.deepPurple,
+                            onTap: _openOffDaysDialog,
+                          ),
+                        ),
+                      ],
+                    ),
+
+                    const SizedBox(height: 24),
+
+                    const Text(
+                      'HISTORY',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: Colors.black54,
+                        letterSpacing: 1.1,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+
+                    if (_rows.isEmpty)
+                      Center(
+                        child: Column(
+                          children: [
+                            const SizedBox(height: 24),
+                            const Text(
+                              'No progress entries yet.',
+                              style: TextStyle(color: Colors.black54),
+                            ),
+                            const SizedBox(height: 12),
+                            ElevatedButton.icon(
+                              onPressed: _openCheckinDialog,
+                              icon: const Icon(Icons.add),
+                              label: const Text('Add your first check-in'),
+                            ),
+                          ],
+                        ),
+                      )
+                    else
+                      ..._rows.map(_entryCard),
+                  ],
                 );
               },
             ),
+    );
+  }
+}
+
+class _QuickActionCard extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final Color accent;
+  final VoidCallback onTap;
+
+  const _QuickActionCard({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.accent,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(18),
+      onTap: onTap,
+      child: Container(
+        height: 132,
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: accent.withOpacity(0.35), width: 1.4),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withOpacity(0.05),
+              blurRadius: 14,
+              offset: const Offset(0, 8),
+            ),
+          ],
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: accent.withOpacity(0.12),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Icon(icon, color: accent, size: 22),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    subtitle,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      color: Colors.black54,
+                    ),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  const Spacer(),
+                  Row(
+                    children: [
+                      Text(
+                        'Add',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: accent,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Icon(Icons.arrow_forward, size: 16, color: accent),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

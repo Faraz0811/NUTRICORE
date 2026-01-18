@@ -7,6 +7,8 @@
 
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:provider/provider.dart';
+import 'app_session.dart';
 
 // ✅ Main app pages
 import 'clients_page.dart';
@@ -17,6 +19,7 @@ import 'meal_planner.dart';
 import 'diet_chart_page.dart';
 import 'calorie_counter_page.dart';
 import 'staff_admin_page.dart';
+import 'auth/client_home_page.dart';
 
 // ======================================================
 // STATEFUL NAVIGATION WIDGET
@@ -31,6 +34,162 @@ class HomeNavigation extends StatefulWidget {
 
 class _HomeNavigationState extends State<HomeNavigation> {
   int _index = 0; // ✅ Start on Clients tab by default
+
+  Future<void> _openImpersonateDialog() async {
+    final sb = Supabase.instance.client;
+
+    List<Map<String, dynamic>> clients = [];
+    try {
+      final rows = await sb
+          .from('clients')
+          .select('id, full_name')
+          .order('full_name');
+
+      clients = List<Map<String, dynamic>>.from(rows as List);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Failed to load clients: $e')));
+      return;
+    }
+
+    final picked = await showDialog<Map<String, dynamic>?>(
+      context: context,
+      builder: (ctx) {
+        final searchCtrl = TextEditingController();
+        List<Map<String, dynamic>> filtered = List.from(clients);
+
+        void applyFilter(String q) {
+          final qq = q.trim().toLowerCase();
+          filtered = clients.where((c) {
+            final name = (c['full_name'] ?? '').toString().toLowerCase();
+            return name.contains(qq);
+          }).toList();
+        }
+
+        return StatefulBuilder(
+          builder: (ctx2, setDlg) => AlertDialog(
+            title: const Text('View as client'),
+            content: SizedBox(
+              width: 420,
+              height: 520,
+              child: Column(
+                children: [
+                  TextField(
+                    controller: searchCtrl,
+                    decoration: const InputDecoration(
+                      prefixIcon: Icon(Icons.search),
+                      hintText: 'Search client...',
+                    ),
+                    onChanged: (v) => setDlg(() {
+                      applyFilter(v);
+                    }),
+                  ),
+                  const SizedBox(height: 10),
+                  Expanded(
+                    child: ListView.builder(
+                      itemCount: filtered.length,
+                      itemBuilder: (_, i) {
+                        final c = filtered[i];
+                        final name = (c['full_name'] ?? 'Unnamed').toString();
+                        return ListTile(
+                          title: Text(name),
+                          onTap: () => Navigator.pop(ctx2, c),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx2, null),
+                child: const Text('Cancel'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+
+    if (picked == null) return;
+
+    final clientId = picked['id'].toString();
+    final clientName = (picked['full_name'] ?? '').toString();
+
+    // ✅ set impersonation
+    context.read<AppSession>().impersonateClient(
+      clientId: clientId,
+      clientName: clientName,
+    );
+    await _openClientDashboardPreview();
+
+    // Optional: jump back to Clients tab
+    setState(() => _index = 0);
+  }
+
+  Future<void> _openClientDashboardPreview() async {
+    final session = context.read<AppSession>();
+    final clientId = session.actingClientId;
+
+    if (clientId == null || clientId.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No client selected for preview')),
+      );
+      return;
+    }
+
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ClientHomePage(
+          clientId: clientId,
+          clientName: session.actingClientName,
+          adminPreview: true, // ✅ important
+        ),
+      ),
+    );
+  }
+
+  Widget _impersonationBanner(AppSession session) {
+    final label = session.actingClientName ?? session.actingClientId ?? '';
+
+    return Material(
+      color: Colors.amber.shade100,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        child: Row(
+          children: [
+            const Icon(Icons.visibility, size: 18),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'Selected client: $label',
+                style: const TextStyle(fontWeight: FontWeight.w600),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+
+            TextButton.icon(
+              onPressed: _openClientDashboardPreview,
+              icon: const Icon(Icons.open_in_new),
+              label: const Text('Open'),
+            ),
+
+            const SizedBox(width: 6),
+
+            TextButton.icon(
+              onPressed: () => context.read<AppSession>().stopImpersonation(),
+              icon: const Icon(Icons.close),
+              label: const Text('Exit'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   late final List<Widget> _pages = <Widget>[
     // 0 — Clients
@@ -150,10 +309,30 @@ class _HomeNavigationState extends State<HomeNavigation> {
   // ======================================================
   @override
   Widget build(BuildContext context) {
+    final session = context.watch<AppSession>();
     return Scaffold(
       appBar: AppBar(
-        title: const Text('NutriCore Admin'),
+        title: Text(
+          session.isImpersonating
+              ? 'NutriCore Admin (Client View)'
+              : 'NutriCore Admin',
+        ),
         actions: [
+          IconButton(
+            tooltip: session.isImpersonating
+                ? 'Switch client'
+                : 'View as client',
+            icon: const Icon(Icons.switch_account),
+            onPressed: _openImpersonateDialog,
+          ),
+
+          if (session.isImpersonating)
+            IconButton(
+              tooltip: 'Exit client view',
+              icon: const Icon(Icons.logout),
+              onPressed: () => context.read<AppSession>().stopImpersonation(),
+            ),
+
           IconButton(
             tooltip: 'Staff Admin (Salary / Appraisal)',
             icon: const Icon(Icons.badge_outlined),
@@ -166,7 +345,14 @@ class _HomeNavigationState extends State<HomeNavigation> {
           ),
         ],
       ),
-      body: IndexedStack(index: _index, children: _pages),
+      body: Column(
+        children: [
+          if (session.isImpersonating) _impersonationBanner(session),
+          Expanded(
+            child: IndexedStack(index: _index, children: _pages),
+          ),
+        ],
+      ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _index,
         onDestinationSelected: (i) => setState(() => _index = i),
