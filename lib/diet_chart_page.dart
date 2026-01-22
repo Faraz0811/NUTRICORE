@@ -42,6 +42,8 @@ class _DietChartPageState extends State<DietChartPage> {
 
   // ⭐ dish_id -> name (fast lookup; avoids repeated list scanning)
   final Map<String, String> _dishNameById = {};
+  // ⭐ client_id -> full_name (fast lookup for meal set UI)
+  final Map<String, String> _clientNameById = {};
 
   // ⭐ Previous-days dishes per client:
   // client_id -> (dishName -> total servings for that day)
@@ -72,11 +74,6 @@ class _DietChartPageState extends State<DietChartPage> {
   // ⭐ Menu rating cache: "<clientId>::<dishId>" -> rating ('loved','liked',...)
   final Map<String, String> _menuRatings = {};
   String _menuRatingKey(String clientId, String dishId) => '$clientId::$dishId';
-  // ======================================================
-  // ⭐ MEAL SET TEMPLATES (reusable saved combinations)
-  // ======================================================
-  bool _templatesLoaded = false;
-  List<_MealSetTemplate> _mealSetTemplates = [];
 
   DateTime _selectedDate = DateTime.now();
   bool _loading = true;
@@ -89,9 +86,16 @@ class _DietChartPageState extends State<DietChartPage> {
   bool _alertFilterOnly = false; // ⭐ NEW: show only clients that have alerts
   // ⭐ NEW: History Filter Variables
   // ⭐ NEW: Selection filter (All / Selected / Unselected)
+  // ======================================================
+  // ⭐ Collapsible top sections
+  // ======================================================
+  bool _controlsExpanded = true; // Filters + actions
+  bool _todayMenuExpanded =
+      false; // Today's menu (I recommend default collapsed)
+  bool _mealSetsExpanded = false; // Meal sets (I recommend default collapsed
   _SelectionFilter _selectionFilter = _SelectionFilter.all;
   DateTime? _historyDate;
-
+  bool _mealSetsCollapsed = false;
   // ⭐ NEW: History meal filter
   // null = All meals, 1..4 = specific meal
   int? _historyMealNumber;
@@ -123,8 +127,9 @@ class _DietChartPageState extends State<DietChartPage> {
   @override
   void initState() {
     super.initState();
-    _loadPresets(); // load saved preset/notes first (fire-and-forget)
-    _loadAll(); // then load data from Supabase
+    _loadPresets();
+    _loadMealSetTemplates(); // ⭐ NEW
+    _loadAll();
   }
 
   Future<void> _confirmLogout() async {
@@ -213,6 +218,15 @@ class _DietChartPageState extends State<DietChartPage> {
       _clients = List<Map<String, dynamic>>.from(clientRows as List);
       _riders = List<Map<String, dynamic>>.from(riderRows as List);
       _dishes = List<Map<String, dynamic>>.from(dishes as List);
+      // ⭐ Build client_id -> client name map once (used by meal sets UI)
+      _clientNameById.clear();
+      for (final c in _clients) {
+        final id = (c['id'] ?? '').toString();
+        final name = (c['full_name'] ?? '').toString();
+        if (id.isNotEmpty) {
+          _clientNameById[id] = name.isEmpty ? id : name;
+        }
+      }
       // ⭐ Build dish_id -> dish name map once (used by history strips)
       _dishNameById.clear();
       for (final d in _dishes) {
@@ -833,6 +847,13 @@ class _DietChartPageState extends State<DietChartPage> {
   // PRESETS / QUICK NOTES STORAGE
   // ======================================================
   static const String _presetStorageKey = 'diet_chart_presets_v1';
+  // ======================================================
+  // ⭐ Meal Set Templates (Saved + Generator)
+  // ======================================================
+  static const String _mealSetTemplatesStorageKey =
+      'diet_chart_meal_set_templates_v1';
+
+  List<_MealSetTemplate> _mealSetTemplates = [];
 
   // base presets; you can tweak this list anytime
   // base presets; you can tweak this list anytime
@@ -845,6 +866,100 @@ class _DietChartPageState extends State<DietChartPage> {
     'Low carb',
     'High protein',
   ];
+  Future<void> _loadMealSetTemplates() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_mealSetTemplatesStorageKey);
+      if (raw == null || raw.trim().isEmpty) return;
+
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return;
+
+      final list = <_MealSetTemplate>[];
+
+      for (final item in decoded) {
+        if (item is! Map) continue;
+
+        final id = (item['id'] ?? '').toString();
+        final name = (item['name'] ?? '').toString();
+        final defRaw = item['def'];
+
+        if (id.isEmpty || name.isEmpty || defRaw is! Map) continue;
+
+        final createdAtMs = (item['created_at_ms'] as num?)?.toInt();
+        final createdAt = createdAtMs == null
+            ? null
+            : DateTime.fromMillisecondsSinceEpoch(createdAtMs);
+
+        final def = _MealSetDef.fromJson(Map<String, dynamic>.from(defRaw));
+
+        list.add(
+          _MealSetTemplate(id: id, name: name, def: def, createdAt: createdAt),
+        );
+      }
+
+      if (!mounted) return;
+      setState(() => _mealSetTemplates = list);
+    } catch (e) {
+      debugPrint('Failed to load meal set templates: $e');
+    }
+  }
+
+  Future<void> _saveMealSetTemplates() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+
+      final jsonList = _mealSetTemplates.map((t) {
+        return {
+          'id': t.id,
+          'name': t.name,
+          'created_at_ms': t.createdAt?.millisecondsSinceEpoch,
+          'def': t.def.toJson(),
+        };
+      }).toList();
+
+      await prefs.setString(_mealSetTemplatesStorageKey, jsonEncode(jsonList));
+    } catch (e) {
+      debugPrint('Failed to save meal set templates: $e');
+    }
+  }
+
+  String _newTemplateId() => DateTime.now().microsecondsSinceEpoch.toString();
+
+  List<String> _clientIdsMatchingTemplateInCurrentFilters(_MealSetDef def) {
+    final baseMap = _tokenServingsFromTemplateMeals(def.meals);
+
+    final ids = <String>[];
+
+    for (final c in _filteredClientsBase) {
+      final cid = (c['id'] ?? '').toString();
+      if (cid.isEmpty) continue;
+
+      final clientMap = _tokenServingsFromClientMeals(cid);
+      if (_clientContainsBaseTemplate(clientMap, baseMap)) {
+        ids.add(cid);
+      }
+    }
+
+    return ids;
+  }
+
+  void _applyTemplateMealsToSelectedClients(Map<int, List<_DishEdit>> meals) {
+    if (_selected.isEmpty) {
+      _toast('Select at least one client first.');
+      return;
+    }
+
+    setState(() {
+      for (final cid in _selected) {
+        _applyMealTemplateToClient(cid, meals);
+      }
+      _dirty = true;
+    });
+
+    _recomputeMenuCounts();
+  }
+
   Future<void> _loadPresets() async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -3028,426 +3143,62 @@ class _DietChartPageState extends State<DietChartPage> {
 
   // ======================================================
   // ======================================================
-  // ⭐ MEAL SETS (Today Sets + Saved Templates)
+  // ⭐ COPY / PULL DIET CHART FROM ANOTHER DATE
   // ======================================================
 
-  _MealSetDef _mealSetDefForClient(String clientId) {
-    final meals = _clientMeals[clientId] ?? <int, _MealEdit>{};
-
-    final Map<int, List<_DishEdit>> out = {
-      1: <_DishEdit>[],
-      2: <_DishEdit>[],
-      3: <_DishEdit>[],
-      4: <_DishEdit>[],
-    };
-
-    for (int meal = 1; meal <= 4; meal++) {
-      final dishes = meals[meal]?.dishes ?? const <_DishEdit>[];
-      out[meal] = dishes
-          .where((d) => d.dishId.isNotEmpty && d.servings > 0)
-          .map(
-            (d) => _DishEdit(
-              dishId: d.dishId,
-              servings: d.servings,
-              preset: d.preset,
-            ),
-          )
-          .toList();
-    }
-
-    return _MealSetDef(meals: out);
-  }
-
-  String _dishNameForId(String dishId) {
-    if (dishId.isEmpty) return '';
-    return _dishNameById[dishId] ??
-        ((_dishById(dishId)?['name'] ?? dishId).toString());
-  }
-
-  String _mealSetMealSummary(_MealSetDef def, int meal, {int maxDishes = 2}) {
-    final dishes = def.meals[meal] ?? const <_DishEdit>[];
-    if (dishes.isEmpty) return '—';
-
-    final shown = dishes.take(maxDishes).toList();
-    final parts = shown.map((d) {
-      final name = _dishNameForId(d.dishId);
-      final presetSuffix =
-          (d.preset.trim().isNotEmpty && d.preset.trim() != 'Normal')
-          ? ' (${d.preset})'
-          : '';
-      return '$name ×${d.servings}$presetSuffix';
-    }).toList();
-
-    final remaining = dishes.length - shown.length;
-    if (remaining > 0) parts.add('+$remaining');
-
-    return parts.join('  ');
-  }
-
-  Map<String, int> _mealSetTotalsForMeal(
-    _MealSetDef def,
-    int meal,
-    int multiplier,
-  ) {
-    final Map<String, int> totals = {};
-    final dishes = def.meals[meal] ?? const <_DishEdit>[];
-
-    for (final d in dishes) {
-      if (d.dishId.isEmpty || d.servings <= 0) continue;
-      totals[d.dishId] = (totals[d.dishId] ?? 0) + (d.servings * multiplier);
-    }
-
-    return totals;
-  }
-
-  List<_MealSetGroup> _computeMealSetGroupsForClients(
-    List<Map<String, dynamic>> clients,
-  ) {
-    final Map<String, _MealSetGroup> map = {};
-
-    for (final c in clients) {
-      final cid = (c['id'] ?? '').toString();
-      if (cid.isEmpty) continue;
-
-      final def = _mealSetDefForClient(cid);
-      if (def.isEmpty) continue; // skip "no meals assigned"
-
-      final sig = def.signature();
-      final group = map.putIfAbsent(
-        sig,
-        () => _MealSetGroup(signature: sig, def: def, clientIds: <String>[]),
-      );
-      group.clientIds.add(cid);
-    }
-
-    final list = map.values.toList();
-    list.sort((a, b) => b.count.compareTo(a.count));
-    return list;
-  }
-
-  void _applyMealSetToClients(Set<String> clientIds, _MealSetDef def) {
-    if (clientIds.isEmpty) return;
-
-    setState(() {
-      for (final cid in clientIds) {
-        _clientMeals.putIfAbsent(cid, () => {});
-        final meals = _clientMeals[cid]!;
-
-        for (int meal = 1; meal <= 4; meal++) {
-          meals.putIfAbsent(meal, () => _MealEdit());
-          final mealEdit = meals[meal]!;
-
-          final newDishes = def.meals[meal] ?? const <_DishEdit>[];
-
-          mealEdit.dishes
-            ..clear()
-            ..addAll(
-              newDishes.map(
-                (d) => _DishEdit(
-                  dishId: d.dishId,
-                  servings: d.servings,
-                  preset: d.preset,
-                ),
-              ),
-            );
+  bool _hasAnyAssignedDishes() {
+    for (final meals in _clientMeals.values) {
+      for (final mealEdit in meals.values) {
+        for (final d in mealEdit.dishes) {
+          if (d.dishId.isNotEmpty && d.servings > 0) return true;
         }
       }
-
-      _dirty = true;
-    });
-
-    _recomputeMenuCounts();
-  }
-
-  // ---------------- Templates (Supabase) ----------------
-  Future<void> _loadMealSetTemplates({
-    bool force = false,
-    bool silent = false,
-  }) async {
-    if (_templatesLoaded && !force) return;
-
-    try {
-      final rows = await _sb
-          .from('meal_set_templates')
-          .select('id, name, definition, created_at')
-          .order('created_at', ascending: false);
-
-      final List<_MealSetTemplate> list = [];
-
-      for (final raw in (rows as List)) {
-        if (raw is! Map) continue;
-        final row = Map<String, dynamic>.from(raw as Map);
-
-        final id = (row['id'] ?? '').toString();
-        final name = (row['name'] ?? '').toString().trim();
-        if (id.isEmpty || name.isEmpty) continue;
-
-        final defRaw = row['definition'];
-        Map<String, dynamic> defMap = {};
-
-        if (defRaw is Map) {
-          defMap = Map<String, dynamic>.from(defRaw as Map);
-        } else if (defRaw is String && defRaw.trim().isNotEmpty) {
-          defMap = Map<String, dynamic>.from(jsonDecode(defRaw) as Map);
-        }
-
-        final createdAtStr = (row['created_at'] ?? '').toString();
-        DateTime? createdAt;
-        if (createdAtStr.isNotEmpty) {
-          createdAt = DateTime.tryParse(createdAtStr);
-        }
-
-        list.add(
-          _MealSetTemplate(
-            id: id,
-            name: name,
-            def: _MealSetDef.fromJson(defMap),
-            createdAt: createdAt,
-          ),
-        );
-      }
-
-      if (!mounted) {
-        _mealSetTemplates = list;
-        _templatesLoaded = true;
-        return;
-      }
-
-      setState(() {
-        _mealSetTemplates = list;
-        _templatesLoaded = true;
-      });
-    } catch (e) {
-      debugPrint('Failed to load meal set templates: $e');
-      if (!silent) {
-        _toast('Meal set templates not available (DB table missing?).');
-      }
-      // Don't lock it as loaded, so you can retry later.
-      _templatesLoaded = false;
     }
+    return false;
   }
 
-  Future<void> _saveMealSetTemplate(String name, _MealSetDef def) async {
-    final clean = name.trim();
-    if (clean.isEmpty) return;
+  Future<void> _openCopyPlanDialog() async {
+    bool copyMenuAlso = true;
 
-    try {
-      await _sb.from('meal_set_templates').insert({
-        'name': clean,
-        'definition': def.toJson(),
-      });
-
-      _toast('Template saved: $clean');
-      await _loadMealSetTemplates(force: true, silent: true);
-    } catch (e) {
-      _toast('Failed to save template: $e');
-    }
-  }
-
-  Future<void> _deleteMealSetTemplate(String id) async {
-    try {
-      await _sb.from('meal_set_templates').delete().eq('id', id);
-      _toast('Template deleted');
-      await _loadMealSetTemplates(force: true, silent: true);
-    } catch (e) {
-      _toast('Failed to delete template: $e');
-    }
-  }
-
-  Future<String?> _promptTextDialog({
-    required BuildContext ctx,
-    required String title,
-    String? initialValue,
-    String hint = '',
-  }) async {
-    final controller = TextEditingController(text: initialValue ?? '');
-
-    final ok = await showDialog<bool>(
-      context: ctx,
-      builder: (dCtx) => AlertDialog(
-        title: Text(title),
-        content: TextField(
-          controller: controller,
-          decoration: InputDecoration(
-            hintText: hint,
-            border: const OutlineInputBorder(),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dCtx, false),
-            child: const Text('Cancel'),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.pop(dCtx, true),
-            child: const Text('Save'),
-          ),
-        ],
-      ),
-    );
-
-    if (ok != true) return null;
-
-    final text = controller.text.trim();
-    if (text.isEmpty) return null;
-    return text;
-  }
-
-  Future<_MealSetDef?> _pickMealSetTargetDialog({
-    required BuildContext ctx,
-    required List<_MealSetGroup> todaySets,
-    required List<_MealSetTemplate> templates,
-    String? excludeSignature,
-  }) async {
-    return showDialog<_MealSetDef>(
-      context: ctx,
-      builder: (dCtx) {
-        return AlertDialog(
-          title: const Text('Replace with…'),
-          content: SizedBox(
-            width: 520,
-            height: 520,
-            child: ListView(
-              children: [
-                const Text(
-                  "Today's sets",
-                  style: TextStyle(fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 6),
-                ...todaySets
-                    .asMap()
-                    .entries
-                    .where((e) {
-                      final g = e.value;
-                      return excludeSignature == null ||
-                          g.signature != excludeSignature;
-                    })
-                    .map((e) {
-                      final idx = e.key + 1;
-                      final g = e.value;
-                      final subtitle =
-                          'M1: ${_mealSetMealSummary(g.def, 1)}\n'
-                          'M2: ${_mealSetMealSummary(g.def, 2)}\n'
-                          'M3: ${_mealSetMealSummary(g.def, 3)}\n'
-                          'M4: ${_mealSetMealSummary(g.def, 4)}';
-
-                      return ListTile(
-                        leading: const Icon(Icons.today),
-                        title: Text('Set $idx  —  ${g.count} clients'),
-                        subtitle: Text(subtitle),
-                        onTap: () => Navigator.pop(dCtx, g.def),
-                      );
-                    }),
-                const Divider(),
-                const Text(
-                  'Templates',
-                  style: TextStyle(fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 6),
-                if (templates.isEmpty)
-                  const Padding(
-                    padding: EdgeInsets.only(top: 8),
-                    child: Text(
-                      'No templates saved yet.',
-                      style: TextStyle(color: Colors.black54),
-                    ),
-                  )
-                else
-                  ...templates.map((t) {
-                    final subtitle =
-                        'M1: ${_mealSetMealSummary(t.def, 1)}\n'
-                        'M2: ${_mealSetMealSummary(t.def, 2)}\n'
-                        'M3: ${_mealSetMealSummary(t.def, 3)}\n'
-                        'M4: ${_mealSetMealSummary(t.def, 4)}';
-
-                    return ListTile(
-                      leading: const Icon(Icons.bookmark),
-                      title: Text(t.name),
-                      subtitle: Text(subtitle),
-                      onTap: () => Navigator.pop(dCtx, t.def),
-                    );
-                  }),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dCtx),
-              child: const Text('Cancel'),
-            ),
-          ],
-        );
-      },
-    );
-  }
-
-  Future<void> _openMealSetsDialog() async {
-    // Load templates (if table exists)
-    await _loadMealSetTemplates(silent: true);
-
-    // Group sets based on CURRENT filters (rider/group/search/history/etc.)
-    final baseClients = _filteredClientsBase;
-    final groups = _computeMealSetGroupsForClients(baseClients);
-
-    // Build name map once for fast lookup in dialog
-    final Map<String, String> clientName = {
-      for (final c in _clients)
-        (c['id'] ?? '').toString(): (c['full_name'] ?? '').toString(),
-    };
-
-    await showDialog(
+    final action = await showDialog<String?>(
       context: context,
       builder: (ctx) {
-        bool showTemplates = false;
-
         return StatefulBuilder(
           builder: (ctx, setDlg) {
             return AlertDialog(
-              title: Text('Meal sets — ${_yyyyMmDd(_selectedDate)}'),
-              content: SizedBox(
-                width: 980,
-                height: 620,
-                child: Column(
-                  children: [
-                    Row(
-                      children: [
-                        ChoiceChip(
-                          label: Text("Today's sets (${groups.length})"),
-                          selected: !showTemplates,
-                          onSelected: (_) =>
-                              setDlg(() => showTemplates = false),
-                        ),
-                        const SizedBox(width: 8),
-                        ChoiceChip(
-                          label: Text(
-                            'Templates (${_mealSetTemplates.length})',
-                          ),
-                          selected: showTemplates,
-                          onSelected: (_) => setDlg(() => showTemplates = true),
-                        ),
-                        const Spacer(),
-                        Text(
-                          'Uses your current filters',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: Colors.black.withOpacity(0.55),
-                          ),
-                        ),
-                      ],
+              title: const Text('Copy diet chart'),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    'Target date: ${_yyyyMmDd(_selectedDate)}\n\n'
+                    'This will overwrite the current on-screen meals for ALL clients on the target date. '
+                    'After copying, press Save to commit.',
+                  ),
+                  const SizedBox(height: 12),
+                  CheckboxListTile(
+                    value: copyMenuAlso,
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Also copy “Today\'s menu” (day_menus)'),
+                    subtitle: const Text(
+                      'Recommended. Keeps the meal boxes & dish picker aligned.',
                     ),
-                    const SizedBox(height: 10),
-                    Expanded(
-                      child: showTemplates
-                          ? _buildTemplatesList(ctx)
-                          : _buildTodaySetsList(ctx, groups, clientName),
-                    ),
-                  ],
-                ),
+                    onChanged: (v) => setDlg(() => copyMenuAlso = v ?? true),
+                  ),
+                ],
               ),
               actions: [
                 TextButton(
-                  onPressed: () => Navigator.pop(ctx),
-                  child: const Text('Close'),
+                  onPressed: () => Navigator.pop(ctx, null),
+                  child: const Text('Cancel'),
+                ),
+                OutlinedButton(
+                  onPressed: () => Navigator.pop(ctx, 'yesterday'),
+                  child: const Text('Copy yesterday'),
+                ),
+                ElevatedButton(
+                  onPressed: () => Navigator.pop(ctx, 'pick'),
+                  child: const Text('Pick date…'),
                 ),
               ],
             );
@@ -3455,349 +3206,470 @@ class _DietChartPageState extends State<DietChartPage> {
         );
       },
     );
-  }
 
-  Widget _buildTodaySetsList(
-    BuildContext dialogCtx,
-    List<_MealSetGroup> groups,
-    Map<String, String> clientName,
-  ) {
-    if (groups.isEmpty) {
-      return const Center(
-        child: Text(
-          'No meal sets found (no meals assigned for clients in current filters).',
-          style: TextStyle(color: Colors.black54),
-        ),
+    if (action == null) return;
+
+    DateTime? source;
+
+    if (action == 'yesterday') {
+      // yesterday relative to TARGET date (this is what you want for planning tomorrow)
+      source = _selectedDate.subtract(const Duration(days: 1));
+    } else if (action == 'pick') {
+      final picked = await showDatePicker(
+        context: context,
+        initialDate: _selectedDate.subtract(const Duration(days: 1)),
+        firstDate: DateTime(2023),
+        lastDate: DateTime(2035),
       );
+      if (picked == null) return;
+      source = picked;
     }
 
-    return ListView.builder(
-      itemCount: groups.length,
-      itemBuilder: (_, i) {
-        final g = groups[i];
-        final count = g.count;
+    if (source == null) return;
 
-        final subtitle =
-            'M1: ${_mealSetMealSummary(g.def, 1)}  |  '
-            'M2: ${_mealSetMealSummary(g.def, 2)}  |  '
-            'M3: ${_mealSetMealSummary(g.def, 3)}  |  '
-            'M4: ${_mealSetMealSummary(g.def, 4)}';
-
-        final clientNames = g.clientIds
-            .map((id) => clientName[id] ?? id)
-            .where((n) => n.trim().isNotEmpty)
-            .toList();
-
-        return Card(
-          margin: const EdgeInsets.only(bottom: 10),
-          child: ExpansionTile(
-            title: Text('Set ${i + 1} — $count clients'),
-            subtitle: Text(
-              subtitle,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-            ),
-            childrenPadding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-            children: [
-              // Meals detail (per-client)
-              for (int meal = 1; meal <= 4; meal++) ...[
-                Text(
-                  _menuMealLabel(meal),
-                  style: const TextStyle(fontWeight: FontWeight.w700),
-                ),
-                const SizedBox(height: 6),
-                if ((g.def.meals[meal] ?? const <_DishEdit>[]).isEmpty)
-                  const Text('—', style: TextStyle(color: Colors.black54))
-                else
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: -6,
-                    children: (g.def.meals[meal] ?? const <_DishEdit>[]).map((
-                      d,
-                    ) {
-                      final name = _dishNameForId(d.dishId);
-                      final preset = d.preset.trim();
-                      final presetSuffix =
-                          (preset.isNotEmpty && preset != 'Normal')
-                          ? ' • $preset'
-                          : '';
-                      return Chip(
-                        label: Text('$name ×${d.servings}$presetSuffix'),
-                        visualDensity: VisualDensity.compact,
-                      );
-                    }).toList(),
-                  ),
-                const SizedBox(height: 10),
-
-                // Packing totals
-                Text(
-                  'Packing totals (${count}× this set)',
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: Colors.black54,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: -6,
-                  children: _mealSetTotalsForMeal(g.def, meal, count).entries
-                      .map((e) {
-                        final name = _dishNameForId(e.key);
-                        return Chip(
-                          label: Text('$name ×${e.value}'),
-                          visualDensity: VisualDensity.compact,
-                          backgroundColor: Colors.grey.shade100,
-                        );
-                      })
-                      .toList(),
-                ),
-                const Divider(height: 22),
-              ],
-
-              // Clients list
-              Text(
-                'Clients ($count)',
-                style: const TextStyle(fontWeight: FontWeight.w700),
-              ),
-              const SizedBox(height: 6),
-              Wrap(
-                spacing: 8,
-                runSpacing: -6,
-                children: [
-                  ...clientNames
-                      .take(24)
-                      .map(
-                        (n) => Chip(
-                          label: Text(n),
-                          visualDensity: VisualDensity.compact,
-                        ),
-                      ),
-                  if (clientNames.length > 24)
-                    Chip(
-                      label: Text('+${clientNames.length - 24} more'),
-                      visualDensity: VisualDensity.compact,
-                    ),
-                ],
-              ),
-              const SizedBox(height: 12),
-
-              // Actions
-              Wrap(
-                spacing: 10,
-                runSpacing: 8,
-                children: [
-                  ElevatedButton.icon(
-                    icon: const Icon(Icons.select_all),
-                    label: const Text('Select these clients'),
-                    onPressed: () {
-                      setState(() {
-                        _selected
-                          ..clear()
-                          ..addAll(g.clientIds);
-                        _selectionFilter = _SelectionFilter.selectedOnly;
-                      });
-                      Navigator.pop(dialogCtx);
-                    },
-                  ),
-                  OutlinedButton.icon(
-                    icon: const Icon(Icons.swap_horiz),
-                    label: const Text('Replace with…'),
-                    onPressed: () async {
-                      final target = await _pickMealSetTargetDialog(
-                        ctx: dialogCtx,
-                        todaySets: groups,
-                        templates: _mealSetTemplates,
-                        excludeSignature: g.signature,
-                      );
-                      if (target == null) return;
-
-                      final ok = await showDialog<bool>(
-                        context: dialogCtx,
-                        builder: (c) => AlertDialog(
-                          title: const Text('Confirm replace'),
-                          content: Text(
-                            'This will overwrite Meal 1–4 for $count client(s). Continue?',
-                          ),
-                          actions: [
-                            TextButton(
-                              onPressed: () => Navigator.pop(c, false),
-                              child: const Text('Cancel'),
-                            ),
-                            ElevatedButton(
-                              onPressed: () => Navigator.pop(c, true),
-                              child: const Text('Replace'),
-                            ),
-                          ],
-                        ),
-                      );
-
-                      if (ok != true) return;
-
-                      _applyMealSetToClients(g.clientIds.toSet(), target);
-                      Navigator.pop(dialogCtx);
-                    },
-                  ),
-                  TextButton.icon(
-                    icon: const Icon(Icons.bookmark_add_outlined),
-                    label: const Text('Save as template'),
-                    onPressed: () async {
-                      final defaultName =
-                          'Set ${i + 1} (${_yyyyMmDd(_selectedDate)})';
-                      final name = await _promptTextDialog(
-                        ctx: dialogCtx,
-                        title: 'Template name',
-                        initialValue: defaultName,
-                        hint: 'e.g. Low-carb Set A',
-                      );
-                      if (name == null) return;
-
-                      await _saveMealSetTemplate(name, g.def);
-                    },
-                  ),
-                ],
-              ),
-            ],
-          ),
-        );
-      },
-    );
+    await _copyDietChartFromDate(source, copyMenuAlso: copyMenuAlso);
   }
 
-  Widget _buildTemplatesList(BuildContext dialogCtx) {
-    if (_mealSetTemplates.isEmpty) {
-      return const Center(
-        child: Text(
-          'No templates saved yet.\n\nTip: Open a set in “Today’s sets” and tap “Save as template”.',
-          textAlign: TextAlign.center,
-          style: TextStyle(color: Colors.black54),
-        ),
-      );
+  Future<void> _copyDietChartFromDate(
+    DateTime sourceDate, {
+    required bool copyMenuAlso,
+  }) async {
+    final srcStr = _yyyyMmDd(sourceDate);
+    final tgtStr = _yyyyMmDd(_selectedDate);
+
+    if (srcStr == tgtStr) {
+      _toast('Source and target dates are the same.');
+      return;
     }
 
-    return ListView.builder(
-      itemCount: _mealSetTemplates.length,
-      itemBuilder: (_, i) {
-        final t = _mealSetTemplates[i];
-        final subtitle =
-            'M1: ${_mealSetMealSummary(t.def, 1)}  |  '
-            'M2: ${_mealSetMealSummary(t.def, 2)}  |  '
-            'M3: ${_mealSetMealSummary(t.def, 3)}  |  '
-            'M4: ${_mealSetMealSummary(t.def, 4)}';
+    // Confirm overwrite if target already has content or unsaved edits
+    final targetHasAnything = _hasAnyAssignedDishes();
 
-        return Card(
-          margin: const EdgeInsets.only(bottom: 10),
-          child: ExpansionTile(
-            title: Text(t.name),
-            subtitle: Text(
-              subtitle,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-            ),
-            childrenPadding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-            children: [
-              for (int meal = 1; meal <= 4; meal++) ...[
-                Text(
-                  _menuMealLabel(meal),
-                  style: const TextStyle(fontWeight: FontWeight.w700),
-                ),
-                const SizedBox(height: 6),
-                if ((t.def.meals[meal] ?? const <_DishEdit>[]).isEmpty)
-                  const Text('—', style: TextStyle(color: Colors.black54))
-                else
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: -6,
-                    children: (t.def.meals[meal] ?? const <_DishEdit>[]).map((
-                      d,
-                    ) {
-                      final name = _dishNameForId(d.dishId);
-                      final preset = d.preset.trim();
-                      final presetSuffix =
-                          (preset.isNotEmpty && preset != 'Normal')
-                          ? ' • $preset'
-                          : '';
-                      return Chip(
-                        label: Text('$name ×${d.servings}$presetSuffix'),
-                        visualDensity: VisualDensity.compact,
-                      );
-                    }).toList(),
-                  ),
-                const Divider(height: 22),
-              ],
-              Wrap(
-                spacing: 10,
-                runSpacing: 8,
-                children: [
-                  ElevatedButton.icon(
-                    icon: const Icon(Icons.playlist_add_check),
-                    label: Text(
-                      _selected.isEmpty
-                          ? 'Apply (select clients first)'
-                          : 'Apply to ${_selected.length} selected',
-                    ),
-                    onPressed: _selected.isEmpty
-                        ? null
-                        : () async {
-                            final ok = await showDialog<bool>(
-                              context: dialogCtx,
-                              builder: (c) => AlertDialog(
-                                title: const Text('Confirm apply'),
-                                content: Text(
-                                  'This will overwrite Meal 1–4 for ${_selected.length} client(s). Continue?',
-                                ),
-                                actions: [
-                                  TextButton(
-                                    onPressed: () => Navigator.pop(c, false),
-                                    child: const Text('Cancel'),
-                                  ),
-                                  ElevatedButton(
-                                    onPressed: () => Navigator.pop(c, true),
-                                    child: const Text('Apply'),
-                                  ),
-                                ],
-                              ),
-                            );
-                            if (ok != true) return;
-
-                            _applyMealSetToClients(_selected.toSet(), t.def);
-                            Navigator.pop(dialogCtx);
-                          },
-                  ),
-                  OutlinedButton.icon(
-                    icon: const Icon(Icons.delete_outline),
-                    label: const Text('Delete template'),
-                    onPressed: () async {
-                      final ok = await showDialog<bool>(
-                        context: dialogCtx,
-                        builder: (c) => AlertDialog(
-                          title: const Text('Delete template?'),
-                          content: Text('Delete "${t.name}"?'),
-                          actions: [
-                            TextButton(
-                              onPressed: () => Navigator.pop(c, false),
-                              child: const Text('Cancel'),
-                            ),
-                            ElevatedButton(
-                              onPressed: () => Navigator.pop(c, true),
-                              child: const Text('Delete'),
-                            ),
-                          ],
-                        ),
-                      );
-                      if (ok != true) return;
-
-                      await _deleteMealSetTemplate(t.id);
-                    },
-                  ),
-                ],
-              ),
-            ],
+    if (_dirty || targetHasAnything) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Overwrite current plan?'),
+          content: Text(
+            'This will overwrite the current on-screen diet chart for $tgtStr.\n\n'
+            'You can still press Save afterwards to commit it to the database.',
           ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Overwrite'),
+            ),
+          ],
+        ),
+      );
+
+      if (ok != true) return;
+    }
+
+    setState(() => _loading = true);
+
+    try {
+      // 1) Load source diet_chart rows
+      final rawDiet = await _sb
+          .from('diet_chart')
+          .select(
+            'client_id, meal_number, dish_id, servings, preset, dish_index',
+          )
+          .eq('plan_date', srcStr)
+          .order('meal_number')
+          .order('dish_index');
+
+      final dietRows = List<Map<String, dynamic>>.from(rawDiet as List);
+
+      if (dietRows.isEmpty) {
+        _toast('No diet chart found on $srcStr.');
+        return;
+      }
+
+      // 2) Build fresh meals map for ALL clients
+      final Map<String, Map<int, _MealEdit>> newMeals = {};
+
+      for (final c in _clients) {
+        final cid = (c['id'] ?? '').toString();
+        if (cid.isEmpty) continue;
+
+        newMeals[cid] = {
+          1: _MealEdit(),
+          2: _MealEdit(),
+          3: _MealEdit(),
+          4: _MealEdit(),
+        };
+      }
+
+      final Set<String> newTodayDishIds = <String>{};
+
+      for (final row in dietRows) {
+        final cid = (row['client_id'] ?? '').toString();
+        if (!newMeals.containsKey(cid)) continue;
+
+        final dishId = (row['dish_id'] ?? '').toString();
+        if (dishId.isEmpty) continue;
+
+        final mealNumRaw = (row['meal_number'] as num?)?.toInt() ?? 1;
+        final mealNum = (mealNumRaw < 1)
+            ? 1
+            : (mealNumRaw > 4)
+            ? 4
+            : mealNumRaw;
+
+        final servings = (row['servings'] as num?)?.toInt() ?? 1;
+        final preset = (row['preset'] ?? 'Normal').toString();
+
+        newMeals[cid]![mealNum]!.dishes.add(
+          _DishEdit(dishId: dishId, servings: servings, preset: preset),
         );
-      },
+
+        newTodayDishIds.add(dishId);
+      }
+
+      // 3) Copy / derive day menu (optional)
+      final Map<int, Set<String>> newMenuByMeal = {
+        1: <String>{},
+        2: <String>{},
+        3: <String>{},
+        4: <String>{},
+      };
+
+      if (copyMenuAlso) {
+        List<Map<String, dynamic>> menuRows = [];
+        try {
+          final rawMenu = await _sb
+              .from('day_menus')
+              .select('dish_id, servings, meal_number')
+              .eq('plan_date', srcStr);
+
+          menuRows = (rawMenu as List).cast<Map<String, dynamic>>();
+        } catch (_) {
+          // backward compatible
+          final rawMenu = await _sb
+              .from('day_menus')
+              .select('dish_id, servings')
+              .eq('plan_date', srcStr);
+
+          menuRows = (rawMenu as List)
+              .cast<Map<String, dynamic>>()
+              .map((m) => {...m, 'meal_number': 1})
+              .toList();
+        }
+
+        if (menuRows.isNotEmpty) {
+          for (final row in menuRows) {
+            final did = (row['dish_id'] ?? '').toString();
+            if (did.isEmpty) continue;
+
+            final mealNumRaw = (row['meal_number'] as num?)?.toInt() ?? 1;
+            final mealNum = (mealNumRaw < 1)
+                ? 1
+                : (mealNumRaw > 4)
+                ? 4
+                : mealNumRaw;
+
+            newMenuByMeal[mealNum]!.add(did);
+          }
+        } else {
+          // If no menu rows exist, derive menu from diet_chart rows
+          for (final row in dietRows) {
+            final did = (row['dish_id'] ?? '').toString();
+            if (did.isEmpty) continue;
+
+            final mealNumRaw = (row['meal_number'] as num?)?.toInt() ?? 1;
+            final mealNum = (mealNumRaw < 1)
+                ? 1
+                : (mealNumRaw > 4)
+                ? 4
+                : mealNumRaw;
+
+            newMenuByMeal[mealNum]!.add(did);
+          }
+        }
+      }
+
+      // 4) Apply into UI state
+      setState(() {
+        _clientMeals
+          ..clear()
+          ..addAll(newMeals);
+
+        _todayDishIds
+          ..clear()
+          ..addAll(newTodayDishIds);
+
+        if (copyMenuAlso) {
+          for (int m = 1; m <= 4; m++) {
+            _dayMenuDishIdsByMeal[m]!
+              ..clear()
+              ..addAll(newMenuByMeal[m]!);
+          }
+          _syncDayMenuUnionFromMeals();
+        }
+
+        _dirty = true;
+      });
+
+      // 5) Sync day_menus for target date (so menu doesn't revert on refresh)
+      if (copyMenuAlso) {
+        try {
+          await _sb.from('day_menus').delete().eq('plan_date', tgtStr);
+        } catch (e) {
+          debugPrint('Failed to clear target day_menus: $e');
+        }
+      }
+
+      // 6) Update counts + persist servings to day_menus
+      await _recomputeMenuCounts();
+
+      _toast('Copied plan from $srcStr → $tgtStr. Press Save.');
+    } catch (e) {
+      _toast('Copy failed: $e');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  // ======================================================
+  // COPY DAY (Yesterday / Pick Date)
+  // ======================================================
+  Future<bool> _confirmOverwriteForCopy() async {
+    // Check if there is anything already in the editor for the current day
+    bool hasAnyAssigned = false;
+
+    for (final meals in _clientMeals.values) {
+      for (final mealEdit in meals.values) {
+        if (mealEdit.dishes.isNotEmpty) {
+          hasAnyAssigned = true;
+          break;
+        }
+      }
+      if (hasAnyAssigned) break;
+    }
+
+    final hasMenu = _dayMenuDishIds.isNotEmpty;
+
+    // If nothing exists and not dirty -> no need to confirm
+    if (!_dirty && !hasAnyAssigned && !hasMenu) return true;
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Overwrite current day?'),
+        content: Text(
+          'Copying will replace the current plan for ${_yyyyMmDd(_selectedDate)} in the editor.\n\n'
+          'Any unsaved changes will be lost. Continue?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Continue'),
+          ),
+        ],
+      ),
     );
+
+    return ok == true;
+  }
+
+  Future<void> _openCopyDayDialog() async {
+    final proceed = await _confirmOverwriteForCopy();
+    if (!proceed) return;
+
+    final choice = await showDialog<String?>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Copy Day'),
+        content: Text(
+          'Copy a full diet chart into ${_yyyyMmDd(_selectedDate)}.\n\n'
+          'Tip: After copying, press Save to commit it to the database.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, null),
+            child: const Text('Cancel'),
+          ),
+          OutlinedButton(
+            onPressed: () => Navigator.pop(ctx, 'yesterday'),
+            child: const Text('Copy Yesterday'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, 'pick'),
+            child: const Text('Pick Date…'),
+          ),
+        ],
+      ),
+    );
+
+    if (choice == null) return;
+
+    DateTime? source;
+
+    if (choice == 'yesterday') {
+      source = _selectedDate.subtract(const Duration(days: 1));
+    } else if (choice == 'pick') {
+      final picked = await showDatePicker(
+        context: context,
+        initialDate: _selectedDate.subtract(const Duration(days: 1)),
+        firstDate: DateTime(2023),
+        lastDate: DateTime(2035),
+      );
+      if (picked == null) return;
+      source = picked;
+    }
+
+    if (source == null) return;
+
+    await _copyDietPlanFromDate(source);
+  }
+
+  Future<void> _copyDietPlanFromDate(DateTime sourceDate) async {
+    final from = _yyyyMmDd(sourceDate);
+    final to = _yyyyMmDd(_selectedDate);
+
+    if (from == to) {
+      _toast('Source date and target date are the same.');
+      return;
+    }
+
+    setState(() => _loading = true);
+
+    try {
+      // 1) Load diet_chart rows for source date
+      final dietRows = await _sb
+          .from('diet_chart')
+          .select(
+            'client_id, meal_number, dish_id, servings, preset, dish_index',
+          )
+          .eq('plan_date', from)
+          .order('client_id')
+          .order('meal_number')
+          .order('dish_index');
+
+      final rows = (dietRows as List).cast<Map<String, dynamic>>();
+
+      if (rows.isEmpty) {
+        _toast('No diet plan found on $from.');
+        return;
+      }
+
+      // 2) Load day_menus rows for source date (optional but best)
+      List<Map<String, dynamic>> menuRows = [];
+      try {
+        final raw = await _sb
+            .from('day_menus')
+            .select('dish_id, meal_number')
+            .eq('plan_date', from);
+
+        menuRows = (raw as List).cast<Map<String, dynamic>>();
+      } catch (_) {
+        // fallback if meal_number doesn't exist
+        try {
+          final raw = await _sb
+              .from('day_menus')
+              .select('dish_id')
+              .eq('plan_date', from);
+
+          menuRows = (raw as List)
+              .cast<Map<String, dynamic>>()
+              .map((m) => {...m, 'meal_number': 1})
+              .toList();
+        } catch (_) {
+          menuRows = [];
+        }
+      }
+
+      // 3) Clear existing menu rows for TARGET date so old chips don't linger
+      try {
+        await _sb.from('day_menus').delete().eq('plan_date', to);
+      } catch (_) {}
+
+      // 4) Apply in-memory
+      setState(() {
+        // Clear current assignments
+        for (final meals in _clientMeals.values) {
+          for (final mealEdit in meals.values) {
+            mealEdit.dishes.clear();
+          }
+        }
+
+        _todayDishIds.clear();
+
+        // Clear today's menu state
+        for (int m = 1; m <= 4; m++) {
+          _dayMenuDishIdsByMeal[m]!.clear();
+        }
+        _dayMenuCounts.clear();
+
+        // A) copy menu columns first (if present)
+        for (final r in menuRows) {
+          final did = (r['dish_id'] ?? '').toString();
+          if (did.isEmpty) continue;
+
+          final mealNum = (r['meal_number'] as num?)?.toInt() ?? 1;
+          final safeMeal = mealNum < 1 ? 1 : (mealNum > 4 ? 4 : mealNum);
+
+          // dish can live in only one meal column
+          for (int mm = 1; mm <= 4; mm++) {
+            _dayMenuDishIdsByMeal[mm]!.remove(did);
+          }
+          _dayMenuDishIdsByMeal[safeMeal]!.add(did);
+        }
+
+        // B) copy diet rows
+        for (final r in rows) {
+          final cid = (r['client_id'] ?? '').toString();
+          final did = (r['dish_id'] ?? '').toString();
+          if (cid.isEmpty || did.isEmpty) continue;
+
+          final mealNum = (r['meal_number'] as num?)?.toInt() ?? 1;
+          final safeMeal = mealNum < 1 ? 1 : (mealNum > 4 ? 4 : mealNum);
+
+          final servings = (r['servings'] as num?)?.toInt() ?? 1;
+          final preset = (r['preset'] ?? 'Normal').toString();
+
+          if (_clientMeals.containsKey(cid)) {
+            _clientMeals[cid]![safeMeal]!.dishes.add(
+              _DishEdit(dishId: did, servings: servings, preset: preset),
+            );
+          }
+
+          _todayDishIds.add(did);
+
+          // Ensure used dishes appear in today's menu if they weren't in day_menus
+          final alreadyInMenu = _dayMenuDishIdsByMeal.values.any(
+            (set) => set.contains(did),
+          );
+          if (!alreadyInMenu) {
+            _dayMenuDishIdsByMeal[safeMeal]!.add(did);
+          }
+        }
+
+        _syncDayMenuUnionFromMeals();
+
+        _dirty = true;
+      });
+
+      // 5) Recompute counts + persist day_menus for target date
+      await _recomputeMenuCounts();
+
+      _toast('Copied diet plan from $from → $to. Press Save to commit.');
+    } catch (e) {
+      _toast('Copy failed: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _loading = false);
+      }
+    }
   }
 
   // BUILD
@@ -3858,14 +3730,112 @@ class _DietChartPageState extends State<DietChartPage> {
             onPressed: _expanded.isEmpty ? null : _collapseAllClients,
           ),
         ],
+      ),
+      // ⭐ MAIN BODY — HISTORY PANEL + ACTION BUTTONS + TODAY'S MENU + CLIENT LIST
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : LayoutBuilder(
+              builder: (context, constraints) {
+                // ✅ Cap how tall the whole "top area" can be.
+                // Change 0.55 → 0.50 or 0.45 if you want even more space for clients.
+                final topMaxHeight = constraints.maxHeight * 0.55;
 
-        bottom: PreferredSize(
-          preferredSize: const Size.fromHeight(150),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
-            child: Column(
-              children: [
-                // SEARCH FIELD ------------------------
+                return Column(
+                  children: [
+                    // ✅ TOP AREA (filters + today's menu + meal sets)
+                    ConstrainedBox(
+                      constraints: BoxConstraints(maxHeight: topMaxHeight),
+                      child: SingleChildScrollView(
+                        physics: const ClampingScrollPhysics(),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _buildControlsPanel(),
+                            _buildTodayMenuBar(),
+                            const SizedBox(height: 4),
+                            _buildMealSetsSection(),
+                          ],
+                        ),
+                      ),
+                    ),
+
+                    const SizedBox(height: 4),
+
+                    // ✅ CLIENT LIST (always gets space, no overflow)
+                    Expanded(
+                      child: RefreshIndicator(
+                        onRefresh: _loadAll,
+                        child: ListView.builder(
+                          padding: const EdgeInsets.fromLTRB(12, 8, 12, 96),
+                          itemCount: _filteredClients.length,
+                          itemBuilder: (_, i) =>
+                              _clientCard(_filteredClients[i]),
+                        ),
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+    );
+  }
+
+  Widget _buildControlsPanel() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+      child: Card(
+        elevation: 0,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: const BorderSide(color: Colors.black12),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+          child: Column(
+            children: [
+              // ---------- HEADER (always visible) ----------
+              Row(
+                children: [
+                  const Icon(Icons.tune, size: 18, color: Colors.deepPurple),
+                  const SizedBox(width: 8),
+                  const Text(
+                    'Filters & actions',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '${_filteredClients.length}/${_clients.length}',
+                    style: const TextStyle(fontSize: 12, color: Colors.black54),
+                  ),
+                  if (_selected.isNotEmpty) ...[
+                    const SizedBox(width: 8),
+                    Text(
+                      '• ${_selected.length} selected',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.deepPurple,
+                      ),
+                    ),
+                  ],
+                  const Spacer(),
+                  IconButton(
+                    icon: Icon(
+                      _controlsExpanded ? Icons.expand_less : Icons.expand_more,
+                    ),
+                    tooltip: _controlsExpanded ? 'Collapse' : 'Expand',
+                    onPressed: () {
+                      setState(() => _controlsExpanded = !_controlsExpanded);
+                    },
+                  ),
+                ],
+              ),
+
+              // ---------- BODY (collapsible) ----------
+              if (_controlsExpanded) ...[
+                const Divider(height: 14),
+
+                // SEARCH FIELD
                 TextField(
                   decoration: const InputDecoration(
                     prefixIcon: Icon(Icons.search),
@@ -3874,15 +3844,14 @@ class _DietChartPageState extends State<DietChartPage> {
                   onChanged: (v) => setState(() => _search = v),
                 ),
 
-                const SizedBox(height: 8),
+                const SizedBox(height: 10),
 
-                // RIDER / GROUP / SELECT ALL / CLEAR ------------------------
+                // Rider + Group filters
                 Row(
                   children: [
                     const Icon(Icons.directions_bike, size: 18),
                     const SizedBox(width: 8),
 
-                    // Rider filter
                     Expanded(
                       child: DropdownButtonFormField<String?>(
                         isDense: true,
@@ -3910,7 +3879,6 @@ class _DietChartPageState extends State<DietChartPage> {
 
                     const SizedBox(width: 8),
 
-                    // Group filter
                     SizedBox(
                       width: 180,
                       child: DropdownButtonFormField<String?>(
@@ -3939,24 +3907,20 @@ class _DietChartPageState extends State<DietChartPage> {
                         onChanged: (v) => setState(() => _selectedGroupId = v),
                       ),
                     ),
+                  ],
+                ),
 
-                    const SizedBox(width: 8),
+                const SizedBox(height: 10),
 
-                    Text(
-                      '${_filteredClients.length} clients',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-
-                    const SizedBox(width: 8),
-
+                // Selection buttons (Wrap avoids overflow)
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
                     ElevatedButton.icon(
                       icon: const Icon(Icons.select_all),
                       label: const Text('Select All'),
                       onPressed: () {
-                        // Capture first (important when selection-filter is active)
                         final ids = _filteredClients
                             .map((c) => c['id'].toString())
                             .toList();
@@ -3966,7 +3930,6 @@ class _DietChartPageState extends State<DietChartPage> {
                             ..clear()
                             ..addAll(ids);
 
-                          // If user was viewing "Unselected only", flip so they can see the result
                           if (_selectionFilter ==
                               _SelectionFilter.unselectedOnly) {
                             _selectionFilter = _SelectionFilter.selectedOnly;
@@ -3974,8 +3937,6 @@ class _DietChartPageState extends State<DietChartPage> {
                         });
                       },
                     ),
-
-                    const SizedBox(width: 4),
                     OutlinedButton.icon(
                       icon: const Icon(Icons.flip_to_back),
                       label: const Text('Select Remaining'),
@@ -3986,8 +3947,6 @@ class _DietChartPageState extends State<DietChartPage> {
                       label: const Text('Unselect All'),
                       onPressed: _selected.isEmpty ? null : _unselectAllClients,
                     ),
-                    const SizedBox(width: 4),
-
                     ElevatedButton.icon(
                       icon: const Icon(Icons.clear_all),
                       label: const Text('Clear'),
@@ -3997,19 +3956,14 @@ class _DietChartPageState extends State<DietChartPage> {
                           _historyClientIds.clear();
                           _historyDishIds.clear();
                           _historyDate = null;
-                          _historyMealNumber = null; // ✅ NEW
+                          _historyMealNumber = null;
                           _historyShowNonReceivers = false;
-                          _historyMatchAllDishes =
-                              true; // ✅ reset to AND default
-
-                          // ✅ Optional but recommended: reset selection view to All so you don't end up with an empty list
+                          _historyMatchAllDishes = true;
                           _selectionFilter = _SelectionFilter.all;
                         });
                       },
                     ),
-                    const SizedBox(width: 4),
-
-                    ElevatedButton.icon(
+                    OutlinedButton.icon(
                       icon: const Icon(Icons.history),
                       label: const Text("History Filter"),
                       onPressed: _openHistoryFilterDialog,
@@ -4017,8 +3971,9 @@ class _DietChartPageState extends State<DietChartPage> {
                   ],
                 ),
 
-                const SizedBox(height: 4),
+                const SizedBox(height: 10),
 
+                // Switches + View chips
                 Row(
                   children: [
                     Switch(
@@ -4040,7 +3995,6 @@ class _DietChartPageState extends State<DietChartPage> {
 
                     const SizedBox(width: 16),
 
-                    // ⭐ NEW: Selection view filter (All / Selected / Unselected)
                     Expanded(
                       child: SingleChildScrollView(
                         scrollDirection: Axis.horizontal,
@@ -4055,7 +4009,6 @@ class _DietChartPageState extends State<DietChartPage> {
                               ),
                             ),
                             const SizedBox(width: 8),
-
                             ChoiceChip(
                               label: const Text('All'),
                               selected:
@@ -4065,7 +4018,6 @@ class _DietChartPageState extends State<DietChartPage> {
                               ),
                             ),
                             const SizedBox(width: 6),
-
                             ChoiceChip(
                               label: Text('Selected (${_selected.length})'),
                               selected:
@@ -4077,7 +4029,6 @@ class _DietChartPageState extends State<DietChartPage> {
                               ),
                             ),
                             const SizedBox(width: 6),
-
                             ChoiceChip(
                               label: const Text('Unselected'),
                               selected:
@@ -4094,98 +4045,76 @@ class _DietChartPageState extends State<DietChartPage> {
                     ),
                   ],
                 ),
+
+                const Divider(height: 18),
+
+                // ACTION BUTTONS
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    ElevatedButton.icon(
+                      icon: const Icon(Icons.playlist_add),
+                      label: const Text('Assign Dish'),
+                      onPressed: _openBulkAssignDialog,
+                    ),
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.swap_horiz),
+                      label: const Text('Replace Dish'),
+                      onPressed: _openBulkReplaceDialog,
+                    ),
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.delete_sweep),
+                      label: const Text('Remove Dish'),
+                      onPressed: _openBulkRemoveDialog,
+                    ),
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.copy),
+                      label: const Text('Copy Day'),
+                      onPressed: _openCopyDayDialog,
+                    ),
+
+                    // Keep these two as you currently have them (working in your UI)
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.layers_outlined),
+                      label: const Text('Meal Sets'),
+                      onPressed: () => _openMealSetsDialog(replaceMode: false),
+                    ),
+
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.swap_horiz),
+                      label: const Text('Replace Meal Set'),
+                      onPressed: () => _openMealSetsDialog(replaceMode: true),
+                    ),
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.auto_awesome),
+                      label: const Text('Set Generator'),
+                      onPressed: _openMealSetTemplatesDialog,
+                    ),
+
+                    TextButton.icon(
+                      icon: const Icon(Icons.local_shipping_outlined),
+                      label: const Text("Delivery Report"),
+                      onPressed: _openDeliveryReport,
+                    ),
+                    TextButton.icon(
+                      icon: const Icon(Icons.restaurant_menu),
+                      label: const Text("Kitchen Summary"),
+                      onPressed: _openKitchenSummary,
+                    ),
+                    TextButton.icon(
+                      icon: const Icon(Icons.date_range),
+                      label: const Text("Multi-Day Summary"),
+                      onPressed: _openMultiKitchenSummary,
+                    ),
+                  ],
+                ),
               ],
-            ),
+            ],
           ),
         ),
       ),
-      // ⭐ MAIN BODY — HISTORY PANEL + ACTION BUTTONS + TODAY'S MENU + CLIENT LIST
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : Column(
-              children: [
-                // ⭐ ACTION BUTTONS — ALWAYS VISIBLE UNDER FILTERS
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
-                  child: Row(
-                    children: [
-                      ElevatedButton.icon(
-                        icon: const Icon(Icons.playlist_add),
-                        label: const Text('Assign Dish'),
-                        onPressed: _openBulkAssignDialog,
-                      ),
-                      const SizedBox(width: 8),
-
-                      OutlinedButton.icon(
-                        icon: const Icon(Icons.swap_horiz),
-                        label: const Text('Replace Dish'),
-                        onPressed: _openBulkReplaceDialog,
-                      ),
-                      const SizedBox(width: 8),
-
-                      OutlinedButton.icon(
-                        icon: const Icon(Icons.delete_sweep),
-                        label: const Text('Remove Dish'),
-                        onPressed: _openBulkRemoveDialog,
-                      ),
-                      const SizedBox(width: 8),
-
-                      TextButton.icon(
-                        icon: const Icon(Icons.local_shipping_outlined),
-                        label: const Text("Delivery Report"),
-                        onPressed: _openDeliveryReport,
-                      ),
-                      const SizedBox(width: 8),
-
-                      TextButton.icon(
-                        icon: const Icon(Icons.restaurant_menu),
-                        label: const Text("Kitchen Summary"),
-                        onPressed: _openKitchenSummary,
-                      ),
-                      const SizedBox(width: 8),
-
-                      TextButton.icon(
-                        icon: const Icon(Icons.date_range),
-                        label: const Text("Multi-Day Summary"),
-                        onPressed: _openMultiKitchenSummary,
-                      ),
-                      const SizedBox(width: 8),
-
-                      TextButton.icon(
-                        icon: const Icon(Icons.layers_outlined),
-                        label: const Text("Meal Sets"),
-                        onPressed: _openMealSetsDialog,
-                      ),
-
-                      const Spacer(),
-                      if (_selected.isNotEmpty)
-                        Text(
-                          '${_selected.length} selected',
-                          style: const TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: Colors.deepPurple,
-                          ),
-                        ),
-                    ],
-                  ),
-                ), // ⭐ TODAY'S MENU BAR – ALSO FIXED
-                _buildTodayMenuBar(),
-                const SizedBox(height: 4),
-
-                // ⭐ ONLY THE CLIENT LIST SCROLLS
-                Expanded(
-                  child: RefreshIndicator(
-                    onRefresh: _loadAll, // 👈 THIS is your real loader
-                    child: ListView.builder(
-                      padding: const EdgeInsets.fromLTRB(12, 8, 12, 96),
-                      itemCount: _filteredClients.length,
-                      itemBuilder: (_, i) => _clientCard(_filteredClients[i]),
-                    ),
-                  ),
-                ),
-              ],
-            ),
     );
   }
 
@@ -4251,7 +4180,7 @@ class _DietChartPageState extends State<DietChartPage> {
       final menuDishes = _menuDishesForMeal(meal);
 
       return Container(
-        width: 260,
+        width: 320,
         margin: const EdgeInsets.only(right: 10),
         padding: const EdgeInsets.all(10),
         decoration: BoxDecoration(
@@ -4294,9 +4223,13 @@ class _DietChartPageState extends State<DietChartPage> {
                   final name = (d['name'] ?? 'Unnamed').toString();
                   final count = _dayMenuCounts[dishId] ?? 0;
 
+                  final labelText = count > 0 ? '×$count  $name' : name;
+
                   return InputChip(
                     label: Text(
-                      count > 0 ? '$name  ×$count' : name,
+                      labelText,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 12,
                         fontWeight: count > 0
@@ -4346,18 +4279,299 @@ class _DietChartPageState extends State<DietChartPage> {
                 style: const TextStyle(fontSize: 12, color: Colors.black54),
               ),
               const Spacer(),
-              const Text(
-                'Use + in each meal box',
-                style: TextStyle(fontSize: 11, color: Colors.black54),
+
+              if (_todayMenuExpanded)
+                const Text(
+                  'Use + in each meal box',
+                  style: TextStyle(fontSize: 11, color: Colors.black54),
+                ),
+
+              IconButton(
+                icon: Icon(
+                  _todayMenuExpanded ? Icons.expand_less : Icons.expand_more,
+                  color: Colors.black54,
+                ),
+                tooltip: _todayMenuExpanded ? 'Collapse' : 'Expand',
+                onPressed: () =>
+                    setState(() => _todayMenuExpanded = !_todayMenuExpanded),
               ),
             ],
           ),
+
           const SizedBox(height: 6),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [_mealBox(1), _mealBox(2), _mealBox(3), _mealBox(4)],
+
+          if (_todayMenuExpanded)
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [_mealBox(1), _mealBox(2), _mealBox(3), _mealBox(4)],
+              ),
             ),
+        ],
+      ),
+    );
+  }
+
+  // ======================================================
+  // ⭐ MEAL SETS (group clients by identical M1..M4 dishes + servings + preset)
+  // ======================================================
+
+  List<_MealSet> _computeMealSetsForCurrentView() {
+    // Use the SAME clients you are currently viewing (filters + selection view)
+    final viewClientIds = _filteredClients
+        .map((c) => (c['id'] ?? '').toString())
+        .where((id) => id.isNotEmpty)
+        .toSet();
+
+    final Map<String, _MealSet> map = {};
+
+    for (final cid in viewClientIds) {
+      final meals = _clientMeals[cid];
+      if (meals == null) continue;
+
+      final keyParts = <String>[];
+      final Map<int, List<_DishEdit>> snapshot = {};
+
+      bool hasAnyDish = false;
+
+      for (int m = 1; m <= 4; m++) {
+        final dishList = (meals[m]?.dishes ?? const <_DishEdit>[])
+            .where((d) => d.dishId.isNotEmpty && d.servings > 0)
+            .toList();
+
+        snapshot[m] = dishList.map((d) => d.copyWith()).toList();
+
+        if (dishList.isNotEmpty) hasAnyDish = true;
+
+        // Key includes: dishId + servings + preset, and keeps order
+        final dishKey = dishList
+            .map((d) => '${d.dishId}~${d.servings}~${d.preset}')
+            .join('|');
+
+        keyParts.add('M$m:$dishKey');
+      }
+
+      // If a client has no dishes at all, don't include in sets
+      if (!hasAnyDish) continue;
+
+      final key = keyParts.join('||');
+
+      final existing = map[key];
+      if (existing == null) {
+        map[key] = _MealSet(key: key, meals: snapshot, clientIds: [cid]);
+      } else {
+        existing.clientIds.add(cid);
+      }
+    }
+
+    final list = map.values.toList()
+      ..sort((a, b) => b.clientIds.length.compareTo(a.clientIds.length));
+
+    return list;
+  }
+
+  String _mealSetDishLabel(_DishEdit d) {
+    final name =
+        _dishNameById[d.dishId] ??
+        (_dishById(d.dishId)?['name'] ?? d.dishId).toString();
+
+    final preset = (d.preset.trim().isEmpty || d.preset == 'Normal')
+        ? ''
+        : ' (${d.preset})';
+
+    return '$name ×${d.servings}$preset';
+  }
+
+  String _mealSetMealSummary(_MealSet set, int mealNum) {
+    final dishes = set.meals[mealNum] ?? const <_DishEdit>[];
+    if (dishes.isEmpty) return '—';
+    return dishes.map(_mealSetDishLabel).join('  ');
+  }
+
+  Future<void> _openMealSetDetailsDialog(_MealSet set, int displayIndex) async {
+    final names =
+        set.clientIds
+            .map((id) => _clientNameById[id] ?? id)
+            .where((n) => n.trim().isNotEmpty)
+            .toList()
+          ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+
+    await showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Meal Set $displayIndex — ${set.clientIds.length} clients'),
+        content: SizedBox(
+          width: 620,
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (int m = 1; m <= 4; m++)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Text(
+                      'M$m: ${_mealSetMealSummary(set, m)}',
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                  ),
+                const SizedBox(height: 12),
+                const Text(
+                  'Clients',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: -6,
+                  children: names
+                      .map(
+                        (n) => Chip(
+                          label: Text(n),
+                          visualDensity: VisualDensity.compact,
+                        ),
+                      )
+                      .toList(),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              // Select everyone in this set (super useful for packing + bulk ops)
+              setState(() {
+                _selected
+                  ..clear()
+                  ..addAll(set.clientIds);
+                _selectionFilter = _SelectionFilter.selectedOnly;
+              });
+              Navigator.pop(ctx);
+            },
+            child: const Text('Select clients'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _mealSetCard(_MealSet set, int displayIndex) {
+    return InkWell(
+      onTap: () => _openMealSetDetailsDialog(set, displayIndex),
+      child: Container(
+        width: 360,
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          border: Border.all(color: Colors.black12),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Set $displayIndex — ${set.clientIds.length} clients',
+              style: const TextStyle(fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 6),
+            for (int m = 1; m <= 4; m++)
+              Text(
+                'M$m: ${_mealSetMealSummary(set, m)}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12, color: Colors.black87),
+              ),
+            const SizedBox(height: 6),
+            const Text(
+              'Tap to view client names',
+              style: TextStyle(fontSize: 11, color: Colors.black54),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMealSetsSection() {
+    final sets = _computeMealSetsForCurrentView();
+    if (sets.isEmpty) return const SizedBox.shrink();
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // ======================================================
+          // HEADER ROW (TITLE + COUNT + COLLAPSE BUTTON)
+          // ======================================================
+          Row(
+            children: [
+              const Text(
+                'Meal sets',
+                style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                '(${sets.length})',
+                style: const TextStyle(fontSize: 12, color: Colors.black54),
+              ),
+              const Spacer(),
+
+              // 👇 Collapse / Expand toggle
+              TextButton.icon(
+                icon: Icon(
+                  _mealSetsCollapsed ? Icons.expand_more : Icons.expand_less,
+                  size: 18,
+                ),
+                label: Text(
+                  _mealSetsCollapsed ? 'Expand' : 'Collapse',
+                  style: const TextStyle(fontSize: 12),
+                ),
+                onPressed: () {
+                  setState(() {
+                    _mealSetsCollapsed = !_mealSetsCollapsed;
+                  });
+                },
+              ),
+            ],
+          ),
+
+          // ======================================================
+          // BODY (COLLAPSIBLE CONTENT)
+          // ======================================================
+          AnimatedCrossFade(
+            firstChild: const SizedBox.shrink(),
+            secondChild: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const SizedBox(height: 6),
+                const Text(
+                  'Tap a set to view clients',
+                  style: TextStyle(fontSize: 11, color: Colors.black54),
+                ),
+                const SizedBox(height: 6),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      for (int i = 0; i < sets.length; i++)
+                        Padding(
+                          padding: const EdgeInsets.only(right: 10),
+                          child: _mealSetCard(sets[i], i + 1),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            crossFadeState: _mealSetsCollapsed
+                ? CrossFadeState.showFirst
+                : CrossFadeState.showSecond,
+            duration: const Duration(milliseconds: 200),
           ),
         ],
       ),
@@ -5279,6 +5493,1649 @@ class _DietChartPageState extends State<DietChartPage> {
   }
 
   // ======================================================
+  // ⭐ Meal Set "BASE + EXTRAS" helpers
+  // ------------------------------------------------------
+  // - BASE set = smallest (core) plan
+  // - EXTRAS = extra dishes or extra servings for specific clients
+  // ======================================================
+
+  String _presetKeyForMealSet(String preset) {
+    final p = preset.trim();
+    if (p.isEmpty) return '';
+    if (p.toLowerCase() == 'normal') return '';
+    return p;
+  }
+
+  String _dishTokenKey(String dishId, String preset) {
+    return '$dishId::${_presetKeyForMealSet(preset)}';
+  }
+
+  Map<int, Map<String, int>> _tokenServingsFromTemplateMeals(
+    Map<int, List<_DishEdit>> templateMeals,
+  ) {
+    final out = <int, Map<String, int>>{
+      1: <String, int>{},
+      2: <String, int>{},
+      3: <String, int>{},
+      4: <String, int>{},
+    };
+
+    for (int meal = 1; meal <= 4; meal++) {
+      final list = templateMeals[meal] ?? const <_DishEdit>[];
+      for (final d in list) {
+        if (d.dishId.isEmpty || d.servings <= 0) continue;
+        final key = _dishTokenKey(d.dishId, d.preset);
+        out[meal]![key] = (out[meal]![key] ?? 0) + d.servings;
+      }
+    }
+
+    return out;
+  }
+
+  Map<int, Map<String, int>> _tokenServingsFromClientMeals(String cid) {
+    final out = <int, Map<String, int>>{
+      1: <String, int>{},
+      2: <String, int>{},
+      3: <String, int>{},
+      4: <String, int>{},
+    };
+
+    final meals = _clientMeals[cid];
+    if (meals == null) return out;
+
+    for (int meal = 1; meal <= 4; meal++) {
+      final list = meals[meal]?.dishes ?? const <_DishEdit>[];
+      for (final d in list) {
+        if (d.dishId.isEmpty || d.servings <= 0) continue;
+        final key = _dishTokenKey(d.dishId, d.preset);
+        out[meal]![key] = (out[meal]![key] ?? 0) + d.servings;
+      }
+    }
+
+    return out;
+  }
+
+  bool _clientContainsBaseTemplate(
+    Map<int, Map<String, int>> client,
+    Map<int, Map<String, int>> base,
+  ) {
+    for (int meal = 1; meal <= 4; meal++) {
+      final baseMeal = base[meal] ?? const <String, int>{};
+      final clientMeal = client[meal] ?? const <String, int>{};
+
+      for (final e in baseMeal.entries) {
+        final have = clientMeal[e.key] ?? 0;
+        if (have < e.value) return false;
+      }
+    }
+    return true;
+  }
+
+  int _planWeight(Map<int, Map<String, int>> plan) {
+    int total = 0;
+    for (int meal = 1; meal <= 4; meal++) {
+      total += plan[meal]?.values.fold<int>(0, (s, v) => s + v) ?? 0;
+    }
+    return total;
+  }
+
+  String _mealSetKeyFromTemplateMeals(Map<int, List<_DishEdit>> templateMeals) {
+    final parts = <String>[];
+
+    for (int meal = 1; meal <= 4; meal++) {
+      final tokens = <String>[];
+      final list = templateMeals[meal] ?? const <_DishEdit>[];
+
+      for (final d in list) {
+        if (d.dishId.isEmpty || d.servings <= 0) continue;
+        final presetKey = _presetKeyForMealSet(d.preset);
+        tokens.add('${d.dishId}^${d.servings}^$presetKey');
+      }
+
+      tokens.sort();
+      parts.add('M$meal:${tokens.join(",")}');
+    }
+
+    return parts.join('|');
+  }
+
+  _DishEdit _dishEditFromToken(String token, int servings) {
+    final parts = token.split('::');
+    final dishId = parts.isNotEmpty ? parts[0] : '';
+    final presetKey = (parts.length >= 2) ? parts[1] : '';
+    final preset = presetKey.isEmpty ? 'Normal' : presetKey;
+
+    return _DishEdit(dishId: dishId, servings: servings, preset: preset);
+  }
+
+  Map<int, List<_DishEdit>> _extrasForClientAgainstBaseMap(
+    String cid,
+    Map<int, Map<String, int>> baseMap,
+  ) {
+    final clientMap = _tokenServingsFromClientMeals(cid);
+
+    final out = <int, List<_DishEdit>>{
+      1: <_DishEdit>[],
+      2: <_DishEdit>[],
+      3: <_DishEdit>[],
+      4: <_DishEdit>[],
+    };
+
+    for (int meal = 1; meal <= 4; meal++) {
+      final clientMeal = clientMap[meal] ?? const <String, int>{};
+      final baseMeal = baseMap[meal] ?? const <String, int>{};
+
+      final extras = <_DishEdit>[];
+
+      for (final e in clientMeal.entries) {
+        final have = e.value;
+        final need = baseMeal[e.key] ?? 0;
+        final diff = have - need;
+        if (diff <= 0) continue;
+
+        extras.add(_dishEditFromToken(e.key, diff));
+      }
+
+      extras.sort(
+        (a, b) => _dishNameQuick(
+          a.dishId,
+        ).toLowerCase().compareTo(_dishNameQuick(b.dishId).toLowerCase()),
+      );
+
+      out[meal] = extras;
+    }
+
+    return out;
+  }
+
+  String _extrasTooltipText(Map<int, List<_DishEdit>> extrasByMeal) {
+    final lines = <String>[];
+
+    for (int meal = 1; meal <= 4; meal++) {
+      final list = extrasByMeal[meal] ?? const <_DishEdit>[];
+      if (list.isEmpty) continue;
+
+      final text = list
+          .map((d) {
+            final name = _dishNameQuick(d.dishId);
+            final preset = _presetKeyForMealSet(d.preset).isEmpty
+                ? ''
+                : ' (${d.preset.trim()})';
+            return '$name ×${d.servings}$preset';
+          })
+          .join(', ');
+
+      lines.add('M$meal: $text');
+    }
+
+    return lines.join('\n');
+  }
+  // ======================================================
+  // ⭐ MEAL SETS (group clients by identical Meal 1..4 template)
+  // ======================================================
+
+  List<_MealSetGroup> _computeMealSetsForCurrentFilters() {
+    final baseClients = _filteredClientsBase;
+
+    final plans = <_MealSetClientPlan>[];
+
+    for (final c in baseClients) {
+      final cid = (c['id'] ?? '').toString();
+      if (cid.isEmpty) continue;
+
+      final meals = _clientMeals[cid];
+      if (meals == null) continue;
+
+      // Candidate BASE template comes from this client's current meals
+      final templateMeals = _cloneMealTemplateFromMeals(meals);
+
+      final hasAnyDish = templateMeals.values
+          .expand((list) => list)
+          .any((d) => d.dishId.isNotEmpty && d.servings > 0);
+
+      if (!hasAnyDish) continue;
+
+      final tokenMap = _tokenServingsFromClientMeals(cid);
+
+      plans.add(
+        _MealSetClientPlan(
+          clientId: cid,
+          templateMeals: templateMeals,
+          tokenMap: tokenMap,
+          weight: _planWeight(tokenMap),
+        ),
+      );
+    }
+
+    // ✅ Smallest plans first = base clients create a set before extras join it
+    plans.sort((a, b) => a.weight.compareTo(b.weight));
+
+    final groups = <_MealSetGroup>[];
+
+    // groupKey -> base token map + weight (for fast containment checks)
+    final Map<String, Map<int, Map<String, int>>> baseMapByKey = {};
+    final Map<String, int> baseWeightByKey = {};
+
+    for (final p in plans) {
+      String? bestKey;
+      int bestWeight = -1;
+
+      // Find the most "specific" base set this client contains
+      for (final g in groups) {
+        final baseMap = baseMapByKey[g.key]!;
+        if (_clientContainsBaseTemplate(p.tokenMap, baseMap)) {
+          final w = baseWeightByKey[g.key] ?? 0;
+          if (w > bestWeight) {
+            bestWeight = w;
+            bestKey = g.key;
+          }
+        }
+      }
+
+      if (bestKey == null) {
+        // Create new BASE set
+        final key = _mealSetKeyFromTemplateMeals(p.templateMeals);
+        final baseMap = _tokenServingsFromTemplateMeals(p.templateMeals);
+
+        final newGroup = _MealSetGroup(
+          key: key,
+          templateMeals: p.templateMeals,
+          clientIds: <String>[p.clientId],
+        );
+
+        groups.add(newGroup);
+        baseMapByKey[key] = baseMap;
+        baseWeightByKey[key] = _planWeight(baseMap);
+      } else {
+        final g = groups.firstWhere((x) => x.key == bestKey);
+        g.clientIds.add(p.clientId);
+      }
+    }
+
+    // Biggest sets first (like your current behavior)
+    groups.sort((a, b) {
+      final byCount = b.clientIds.length.compareTo(a.clientIds.length);
+      if (byCount != 0) return byCount;
+      return a.key.compareTo(b.key);
+    });
+
+    return groups;
+  }
+
+  /// Signature for grouping:
+  /// - per meal: dishId + servings + preset
+  /// - order-insensitive within the same meal (so same combo groups even if order differs)
+  String _mealSetKeyFromMeals(Map<int, _MealEdit> meals) {
+    final parts = <String>[];
+
+    for (int m = 1; m <= 4; m++) {
+      final tokens = <String>[];
+      final dishes = meals[m]?.dishes ?? const <_DishEdit>[];
+
+      for (final d in dishes) {
+        if (d.dishId.isEmpty || d.servings <= 0) continue;
+        tokens.add('${d.dishId}^${d.servings}^${d.preset.trim()}');
+      }
+
+      tokens.sort();
+      parts.add('M$m:${tokens.join(",")}');
+    }
+
+    return parts.join('|');
+  }
+
+  Map<int, List<_DishEdit>> _cloneMealTemplateFromMeals(
+    Map<int, _MealEdit> meals,
+  ) {
+    final Map<int, List<_DishEdit>> out = {};
+    for (int m = 1; m <= 4; m++) {
+      final list = meals[m]?.dishes ?? const <_DishEdit>[];
+      out[m] = list
+          .where((d) => d.dishId.isNotEmpty && d.servings > 0)
+          .map(
+            (d) => _DishEdit(
+              dishId: d.dishId,
+              servings: d.servings,
+              preset: d.preset,
+            ),
+          )
+          .toList();
+    }
+    return out;
+  }
+
+  String _dishNameQuick(String dishId) {
+    if (dishId.isEmpty) return 'Select dish';
+    return _dishNameById[dishId] ??
+        (_dishById(dishId)?['name']?.toString() ?? dishId);
+  }
+
+  String _mealSummaryLine(int meal, List<_DishEdit> dishes) {
+    if (dishes.isEmpty) return 'M$meal: —';
+    final parts = dishes
+        .map((d) => '${_dishNameQuick(d.dishId)} ×${d.servings}')
+        .toList();
+    return 'M$meal: ${parts.join("  ")}';
+  }
+  // ======================================================
+  // ⭐ MEAL SET MEMBERSHIP HELPERS
+  // - Remove client from a set  => clear their 4 meals
+  // - Add client to a set      => replace their 4 meals with the set template
+  // ======================================================
+
+  bool _clientHasAnyAssignedDishes(String cid) {
+    final meals = _clientMeals[cid];
+    if (meals == null) return false;
+
+    for (final mealEdit in meals.values) {
+      for (final d in mealEdit.dishes) {
+        if (d.dishId.isNotEmpty && d.servings > 0) return true;
+      }
+    }
+    return false;
+  }
+
+  void _clearClientPlan(String cid) {
+    _clientMeals.putIfAbsent(cid, () => {});
+    final meals = _clientMeals[cid]!;
+
+    for (int m = 1; m <= 4; m++) {
+      meals.putIfAbsent(m, () => _MealEdit());
+      meals[m]!.dishes.clear();
+    }
+  }
+
+  void _applyMealTemplateToClient(
+    String cid,
+    Map<int, List<_DishEdit>> templateMeals,
+  ) {
+    _clientMeals.putIfAbsent(cid, () => {});
+    final meals = _clientMeals[cid]!;
+
+    for (int m = 1; m <= 4; m++) {
+      meals.putIfAbsent(m, () => _MealEdit());
+
+      final source = templateMeals[m] ?? const <_DishEdit>[];
+
+      meals[m]!.dishes
+        ..clear()
+        ..addAll(
+          source
+              .where((d) => d.dishId.isNotEmpty && d.servings > 0)
+              .map(
+                (d) => _DishEdit(
+                  dishId: d.dishId,
+                  servings: d.servings,
+                  preset: d.preset,
+                ),
+              )
+              .toList(),
+        );
+    }
+  }
+
+  /// Pick a client from the CURRENT FILTERED VIEW.
+  /// (So the popup stays consistent with your filters.)
+  Future<String?> _pickClientForMealSetDialog({
+    required String title,
+    required List<Map<String, dynamic>> candidates,
+    required Set<String> excludeClientIds,
+    required Map<String, int> currentSetByClient,
+  }) async {
+    String q = '';
+
+    return showDialog<String>(
+      context: context,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setSB) {
+            final filtered = candidates.where((c) {
+              final id = (c['id'] ?? '').toString();
+              if (id.isEmpty) return false;
+              if (excludeClientIds.contains(id)) return false;
+
+              final name = (c['full_name'] ?? '').toString().toLowerCase();
+              final notes = (c['preference_notes'] ?? '')
+                  .toString()
+                  .toLowerCase();
+              final idLower = id.toLowerCase();
+
+              if (q.isEmpty) return true;
+              return name.contains(q) ||
+                  notes.contains(q) ||
+                  idLower.contains(q);
+            }).toList();
+
+            filtered.sort((a, b) {
+              final an = (a['full_name'] ?? '').toString().toLowerCase();
+              final bn = (b['full_name'] ?? '').toString().toLowerCase();
+              return an.compareTo(bn);
+            });
+
+            return AlertDialog(
+              title: Text(title),
+              content: SizedBox(
+                width: 520,
+                height: 520,
+                child: Column(
+                  children: [
+                    const Text(
+                      'Selecting a client will MOVE them into this set '
+                      '(their current meals will be replaced).',
+                      style: TextStyle(fontSize: 12, color: Colors.black54),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      decoration: const InputDecoration(
+                        prefixIcon: Icon(Icons.search),
+                        hintText: 'Search client…',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                      onChanged: (text) => setSB(() {
+                        q = text.trim().toLowerCase();
+                      }),
+                    ),
+                    const SizedBox(height: 10),
+                    Expanded(
+                      child: filtered.isEmpty
+                          ? const Center(
+                              child: Text(
+                                'No matching clients',
+                                style: TextStyle(color: Colors.black54),
+                              ),
+                            )
+                          : ListView.builder(
+                              itemCount: filtered.length,
+                              itemBuilder: (_, i) {
+                                final c = filtered[i];
+                                final id = (c['id'] ?? '').toString();
+                                final name = (c['full_name'] ?? '').toString();
+
+                                final setNo = currentSetByClient[id];
+                                final subtitle = (setNo == null)
+                                    ? 'Currently: No meal set (empty plan)'
+                                    : 'Currently: Set $setNo';
+
+                                return ListTile(
+                                  dense: true,
+                                  title: Text(name.isEmpty ? id : name),
+                                  subtitle: Text(subtitle),
+                                  onTap: () => Navigator.pop(ctx, id),
+                                );
+                              },
+                            ),
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Cancel'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Future<void> _openMealSetTemplatesDialog() async {
+    await showDialog(
+      context: context,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setDlg) {
+            return AlertDialog(
+              title: Row(
+                children: [
+                  const Text('Meal set templates'),
+                  const Spacer(),
+                  TextButton.icon(
+                    icon: const Icon(Icons.auto_awesome),
+                    label: const Text('Generator'),
+                    onPressed: () async {
+                      Navigator.pop(ctx);
+                      await _openMealSetGeneratorDialog();
+                    },
+                  ),
+                ],
+              ),
+              content: SizedBox(
+                width: 900,
+                height: 560,
+                child: _mealSetTemplates.isEmpty
+                    ? const Center(
+                        child: Text(
+                          'No templates yet.\nTap “Generator” to create combinations.',
+                          textAlign: TextAlign.center,
+                        ),
+                      )
+                    : ListView.builder(
+                        itemCount: _mealSetTemplates.length,
+                        itemBuilder: (_, i) {
+                          final t = _mealSetTemplates[i];
+                          final matchedIds =
+                              _clientIdsMatchingTemplateInCurrentFilters(t.def);
+
+                          final created = (t.createdAt == null)
+                              ? ''
+                              : DateFormat(
+                                  'yyyy-MM-dd  HH:mm',
+                                ).format(t.createdAt!);
+
+                          return Card(
+                            margin: const EdgeInsets.only(bottom: 10),
+                            child: Padding(
+                              padding: const EdgeInsets.all(12),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          t.name,
+                                          style: const TextStyle(
+                                            fontWeight: FontWeight.w700,
+                                            fontSize: 15,
+                                          ),
+                                        ),
+                                      ),
+                                      if (created.isNotEmpty)
+                                        Text(
+                                          created,
+                                          style: const TextStyle(
+                                            fontSize: 11,
+                                            color: Colors.black54,
+                                          ),
+                                        ),
+                                      const SizedBox(width: 8),
+                                      IconButton(
+                                        tooltip: 'Delete template',
+                                        icon: const Icon(Icons.delete_outline),
+                                        onPressed: () async {
+                                          final ok = await showDialog<bool>(
+                                            context: context,
+                                            builder: (c2) => AlertDialog(
+                                              title: const Text(
+                                                'Delete template?',
+                                              ),
+                                              content: Text(
+                                                'Delete "${t.name}"?',
+                                              ),
+                                              actions: [
+                                                TextButton(
+                                                  onPressed: () =>
+                                                      Navigator.pop(c2, false),
+                                                  child: const Text('Cancel'),
+                                                ),
+                                                ElevatedButton(
+                                                  onPressed: () =>
+                                                      Navigator.pop(c2, true),
+                                                  child: const Text('Delete'),
+                                                ),
+                                              ],
+                                            ),
+                                          );
+
+                                          if (ok != true) return;
+
+                                          setState(() {
+                                            _mealSetTemplates.removeWhere(
+                                              (x) => x.id == t.id,
+                                            );
+                                          });
+                                          await _saveMealSetTemplates();
+                                          setDlg(() {});
+                                        },
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 6),
+
+                                  Text(
+                                    _mealSummaryLine(
+                                      1,
+                                      t.def.meals[1] ?? const [],
+                                    ),
+                                  ),
+                                  Text(
+                                    _mealSummaryLine(
+                                      2,
+                                      t.def.meals[2] ?? const [],
+                                    ),
+                                  ),
+                                  Text(
+                                    _mealSummaryLine(
+                                      3,
+                                      t.def.meals[3] ?? const [],
+                                    ),
+                                  ),
+                                  Text(
+                                    _mealSummaryLine(
+                                      4,
+                                      t.def.meals[4] ?? const [],
+                                    ),
+                                  ),
+
+                                  const SizedBox(height: 10),
+
+                                  Wrap(
+                                    spacing: 8,
+                                    runSpacing: 8,
+                                    children: [
+                                      OutlinedButton.icon(
+                                        icon: const Icon(
+                                          Icons.check_circle_outline,
+                                        ),
+                                        label: Text(
+                                          'Select matched (${matchedIds.length})',
+                                        ),
+                                        onPressed: matchedIds.isEmpty
+                                            ? null
+                                            : () {
+                                                setState(() {
+                                                  _selected
+                                                    ..clear()
+                                                    ..addAll(matchedIds);
+                                                  _selectionFilter =
+                                                      _SelectionFilter
+                                                          .selectedOnly;
+                                                });
+                                                Navigator.pop(ctx);
+                                              },
+                                      ),
+                                      ElevatedButton.icon(
+                                        icon: const Icon(
+                                          Icons.playlist_add_check,
+                                        ),
+                                        label: Text(
+                                          'Apply to selected (${_selected.length})',
+                                        ),
+                                        onPressed: _selected.isEmpty
+                                            ? null
+                                            : () {
+                                                Navigator.pop(ctx);
+                                                _applyTemplateMealsToSelectedClients(
+                                                  t.def.meals,
+                                                );
+                                                _toast(
+                                                  'Applied "${t.name}" to ${_selected.length} clients (press Save)',
+                                                );
+                                              },
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Close'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  String _idxToLetter(int idx) {
+    final base = 'A'.codeUnitAt(0);
+    final code = base + idx;
+    return String.fromCharCode(code);
+  }
+
+  Future<void> _openMealSetGeneratorDialog() async {
+    final prefixCtrl = TextEditingController(text: 'Auto');
+    final maxCtrl = TextEditingController(text: '50');
+
+    // Seed options from today's menu (fast workflow)
+    final options = <int, List<_DishEdit>>{
+      1: (_dayMenuDishIdsByMeal[1] ?? {})
+          .map((id) => _DishEdit(dishId: id, servings: 1, preset: 'Normal'))
+          .toList(),
+      2: (_dayMenuDishIdsByMeal[2] ?? {})
+          .map((id) => _DishEdit(dishId: id, servings: 1, preset: 'Normal'))
+          .toList(),
+      3: (_dayMenuDishIdsByMeal[3] ?? {})
+          .map((id) => _DishEdit(dishId: id, servings: 1, preset: 'Normal'))
+          .toList(),
+      4: (_dayMenuDishIdsByMeal[4] ?? {})
+          .map((id) => _DishEdit(dishId: id, servings: 1, preset: 'Normal'))
+          .toList(),
+    };
+
+    for (int m = 1; m <= 4; m++) {
+      options[m]!.sort(
+        (a, b) => _dishNameQuick(
+          a.dishId,
+        ).toLowerCase().compareTo(_dishNameQuick(b.dishId).toLowerCase()),
+      );
+    }
+
+    int combosCount() {
+      for (int m = 1; m <= 4; m++) {
+        if (options[m]!.isEmpty) return 0;
+      }
+      return options[1]!.length *
+          options[2]!.length *
+          options[3]!.length *
+          options[4]!.length;
+    }
+
+    Future<_DishEdit?> editOption(_DishEdit current) async {
+      int servings = current.servings;
+      String preset = _presets.contains(current.preset)
+          ? current.preset
+          : 'Normal';
+
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDlg) => AlertDialog(
+            title: const Text('Edit option'),
+            content: SizedBox(
+              width: 420,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(_dishNameQuick(current.dishId)),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      const Text('Servings:'),
+                      const SizedBox(width: 12),
+                      IconButton(
+                        icon: const Icon(Icons.remove),
+                        onPressed: servings <= 1
+                            ? null
+                            : () => setDlg(() => servings--),
+                      ),
+                      Text(
+                        '$servings',
+                        style: const TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.add),
+                        onPressed: () => setDlg(() => servings++),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<String>(
+                    value: preset,
+                    decoration: const InputDecoration(
+                      labelText: 'Preset',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                    items: _presets
+                        .map((p) => DropdownMenuItem(value: p, child: Text(p)))
+                        .toList(),
+                    onChanged: (v) {
+                      if (v == null) return;
+                      setDlg(() => preset = v);
+                    },
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Save'),
+              ),
+            ],
+          ),
+        ),
+      );
+
+      if (ok != true) return null;
+
+      return _DishEdit(
+        dishId: current.dishId,
+        servings: servings,
+        preset: preset,
+      );
+    }
+
+    await showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setDlg) {
+            Widget mealOptions(int meal) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '${_menuMealLabel(meal)} options',
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (int i = 0; i < options[meal]!.length; i++)
+                        InputChip(
+                          label: Text(
+                            '${_dishNameQuick(options[meal]![i].dishId)} ×${options[meal]![i].servings}'
+                            '${_presetKeyForMealSet(options[meal]![i].preset).isEmpty ? '' : ' (${options[meal]![i].preset})'}',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          onPressed: () async {
+                            final updated = await editOption(options[meal]![i]);
+                            if (updated == null) return;
+                            setDlg(() => options[meal]![i] = updated);
+                          },
+                          onDeleted: () {
+                            setDlg(() => options[meal]!.removeAt(i));
+                          },
+                        ),
+                      ActionChip(
+                        avatar: const Icon(Icons.add, size: 18),
+                        label: const Text('Add'),
+                        onPressed: () async {
+                          final picked = await _pickDishForMealDialog(meal);
+                          if (picked == null) return;
+                          final id = picked['id'].toString();
+
+                          // Prevent duplicates in same meal options
+                          final exists = options[meal]!.any(
+                            (d) => d.dishId == id,
+                          );
+                          if (exists) return;
+
+                          setDlg(() {
+                            options[meal]!.add(
+                              _DishEdit(
+                                dishId: id,
+                                servings: 1,
+                                preset: 'Normal',
+                              ),
+                            );
+                            options[meal]!.sort(
+                              (a, b) => _dishNameQuick(a.dishId)
+                                  .toLowerCase()
+                                  .compareTo(
+                                    _dishNameQuick(b.dishId).toLowerCase(),
+                                  ),
+                            );
+                          });
+                        },
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                ],
+              );
+            }
+
+            final combos = combosCount();
+            final maxSets = int.tryParse(maxCtrl.text.trim()) ?? 50;
+
+            return AlertDialog(
+              title: const Text('Meal set generator'),
+              content: SizedBox(
+                width: 900,
+                height: 560,
+                child: SingleChildScrollView(
+                  child: Column(
+                    children: [
+                      TextField(
+                        controller: prefixCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'Template name prefix',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: maxCtrl,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: 'Max templates to generate (safety cap)',
+                          border: OutlineInputBorder(),
+                        ),
+                        onChanged: (_) => setDlg(() {}),
+                      ),
+                      const SizedBox(height: 12),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          combos == 0
+                              ? 'Pick at least 1 option for each meal.'
+                              : 'Will generate $combos combinations (capped at $maxSets).',
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w600,
+                            color: Colors.black87,
+                          ),
+                        ),
+                      ),
+                      const Divider(height: 24),
+
+                      mealOptions(1),
+                      mealOptions(2),
+                      mealOptions(3),
+                      mealOptions(4),
+                    ],
+                  ),
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Cancel'),
+                ),
+                ElevatedButton.icon(
+                  icon: const Icon(Icons.auto_awesome),
+                  label: const Text('Generate'),
+                  onPressed: combos == 0
+                      ? null
+                      : () async {
+                          final prefix = prefixCtrl.text.trim().isEmpty
+                              ? 'Auto'
+                              : prefixCtrl.text.trim();
+                          final cap = int.tryParse(maxCtrl.text.trim()) ?? 50;
+
+                          final existingSigs = _mealSetTemplates
+                              .map((t) => t.def.signature())
+                              .toSet();
+
+                          final newTemplates = <_MealSetTemplate>[];
+
+                          int made = 0;
+
+                          for (int i1 = 0; i1 < options[1]!.length; i1++) {
+                            for (int i2 = 0; i2 < options[2]!.length; i2++) {
+                              for (int i3 = 0; i3 < options[3]!.length; i3++) {
+                                for (
+                                  int i4 = 0;
+                                  i4 < options[4]!.length;
+                                  i4++
+                                ) {
+                                  if (made >= cap) break;
+
+                                  final def = _MealSetDef(
+                                    meals: {
+                                      1: [
+                                        _DishEdit(
+                                          dishId: options[1]![i1].dishId,
+                                          servings: options[1]![i1].servings,
+                                          preset: options[1]![i1].preset,
+                                        ),
+                                      ],
+                                      2: [
+                                        _DishEdit(
+                                          dishId: options[2]![i2].dishId,
+                                          servings: options[2]![i2].servings,
+                                          preset: options[2]![i2].preset,
+                                        ),
+                                      ],
+                                      3: [
+                                        _DishEdit(
+                                          dishId: options[3]![i3].dishId,
+                                          servings: options[3]![i3].servings,
+                                          preset: options[3]![i3].preset,
+                                        ),
+                                      ],
+                                      4: [
+                                        _DishEdit(
+                                          dishId: options[4]![i4].dishId,
+                                          servings: options[4]![i4].servings,
+                                          preset: options[4]![i4].preset,
+                                        ),
+                                      ],
+                                    },
+                                  );
+
+                                  final sig = def.signature();
+                                  if (existingSigs.contains(sig)) continue;
+
+                                  existingSigs.add(sig);
+
+                                  final name =
+                                      '$prefix M1${_idxToLetter(i1)}-M2${_idxToLetter(i2)}-M3${_idxToLetter(i3)}-M4${_idxToLetter(i4)}';
+
+                                  newTemplates.add(
+                                    _MealSetTemplate(
+                                      id: _newTemplateId(),
+                                      name: name,
+                                      def: def,
+                                      createdAt: DateTime.now(),
+                                    ),
+                                  );
+
+                                  made++;
+                                }
+                                if (made >= cap) break;
+                              }
+                              if (made >= cap) break;
+                            }
+                            if (made >= cap) break;
+                          }
+
+                          setState(() {
+                            // Put newest on top
+                            _mealSetTemplates = [
+                              ...newTemplates.reversed,
+                              ..._mealSetTemplates,
+                            ];
+                          });
+
+                          await _saveMealSetTemplates();
+
+                          Navigator.pop(ctx);
+
+                          _toast(
+                            'Generated $made template(s). Open “Set Generator” to apply.',
+                          );
+                        },
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  // ======================================================
+  // ⭐ MEAL SETS DIALOG (viewer + replace-mode)
+  // ======================================================
+  Future<void> _openMealSetsDialog({required bool replaceMode}) async {
+    final initialSets = _computeMealSetsForCurrentFilters();
+    if (initialSets.isEmpty) {
+      _toast('No meal sets found for the current filters.');
+      return;
+    }
+
+    final Map<String, String> nameById = {
+      for (final c in _clients)
+        (c['id'] ?? '').toString(): (c['full_name'] ?? '').toString(),
+    };
+
+    await showDialog(
+      context: context,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setDlg) {
+            final sets = _computeMealSetsForCurrentFilters();
+
+            // clientId -> current set number (1-based) for the picker subtitle
+            final Map<String, int> setNoByClient = {};
+            for (int si = 0; si < sets.length; si++) {
+              for (final cid in sets[si].clientIds) {
+                setNoByClient[cid] = si + 1;
+              }
+            }
+
+            if (sets.isEmpty) {
+              return AlertDialog(
+                title: Text(replaceMode ? 'Replace meal set' : 'Meal sets'),
+                content: const SizedBox(
+                  width: 520,
+                  height: 200,
+                  child: Center(child: Text('No meal sets found.')),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    child: const Text('Close'),
+                  ),
+                ],
+              );
+            }
+
+            return AlertDialog(
+              title: Text(replaceMode ? 'Replace meal set' : 'Meal sets'),
+              content: SizedBox(
+                width: 760,
+                height: 560,
+                child: ListView.builder(
+                  itemCount: sets.length,
+                  itemBuilder: (_, i) {
+                    final s = sets[i];
+                    final baseMap = _tokenServingsFromTemplateMeals(
+                      s.templateMeals,
+                    );
+
+                    // Sort client IDs by name (but keep IDs for delete action)
+                    final idsSorted = List<String>.from(s.clientIds);
+                    idsSorted.sort((a, b) {
+                      final an = (nameById[a] ?? a).toLowerCase();
+                      final bn = (nameById[b] ?? b).toLowerCase();
+                      return an.compareTo(bn);
+                    });
+
+                    // In view-mode you can still shorten the list
+                    final shownIds = replaceMode
+                        ? idsSorted
+                        : idsSorted.take(18).toList();
+                    final remaining = idsSorted.length - shownIds.length;
+
+                    Future<void> addClientToThisSet() async {
+                      final pickedId = await _pickClientForMealSetDialog(
+                        title: 'Add client → Set ${i + 1}',
+                        candidates: _filteredClientsBase,
+                        excludeClientIds: s.clientIds.toSet(),
+                        currentSetByClient: setNoByClient,
+                      );
+                      if (pickedId == null) return;
+
+                      setState(() {
+                        _applyMealTemplateToClient(pickedId, s.templateMeals);
+                        _dirty = true;
+                        _recomputeMenuCounts();
+                      });
+
+                      setDlg(() {}); // refresh dialog UI
+                      _toast(
+                        'Moved ${(nameById[pickedId] ?? pickedId)} to Set ${i + 1} (press Save)',
+                      );
+                    }
+
+                    void removeClientFromThisSet(String cid) {
+                      setState(() {
+                        _clearClientPlan(cid); // becomes "unassigned"
+                        _dirty = true;
+                        _recomputeMenuCounts();
+                      });
+
+                      setDlg(() {}); // refresh dialog UI
+                      _toast(
+                        'Removed ${(nameById[cid] ?? cid)} from Set ${i + 1} (plan cleared) — press Save',
+                      );
+                    }
+
+                    return Card(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      child: Padding(
+                        padding: const EdgeInsets.all(10),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Text(
+                                  'Set ${i + 1} — ${s.clientIds.length} clients',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const Spacer(),
+
+                                // ✅ NEW: Add client (only in replaceMode to keep UI clean)
+                                if (replaceMode)
+                                  IconButton(
+                                    icon: const Icon(Icons.person_add_alt_1),
+                                    tooltip: 'Add client to this set',
+                                    onPressed: addClientToThisSet,
+                                  ),
+
+                                TextButton.icon(
+                                  icon: const Icon(Icons.check_circle_outline),
+                                  label: const Text('Select clients'),
+                                  onPressed: () {
+                                    setState(() {
+                                      _selected
+                                        ..clear()
+                                        ..addAll(s.clientIds);
+                                      _selectionFilter =
+                                          _SelectionFilter.selectedOnly;
+                                    });
+                                    Navigator.pop(ctx);
+                                  },
+                                ),
+
+                                if (replaceMode)
+                                  ElevatedButton.icon(
+                                    icon: const Icon(Icons.swap_horiz),
+                                    label: const Text('Replace'),
+                                    onPressed: () async {
+                                      Navigator.pop(ctx);
+                                      await _openEditMealSetDialog(s);
+                                    },
+                                  ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+
+                            Text(
+                              _mealSummaryLine(
+                                1,
+                                s.templateMeals[1] ?? const [],
+                              ),
+                            ),
+                            Text(
+                              _mealSummaryLine(
+                                2,
+                                s.templateMeals[2] ?? const [],
+                              ),
+                            ),
+                            Text(
+                              _mealSummaryLine(
+                                3,
+                                s.templateMeals[3] ?? const [],
+                              ),
+                            ),
+                            Text(
+                              _mealSummaryLine(
+                                4,
+                                s.templateMeals[4] ?? const [],
+                              ),
+                            ),
+
+                            const SizedBox(height: 10),
+
+                            if (replaceMode)
+                              const Text(
+                                'Tip: tap × on a client to remove them (clears their meals).',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: Colors.black54,
+                                ),
+                              ),
+                            if (replaceMode) const SizedBox(height: 6),
+
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: -8,
+                              children: [
+                                for (final cid in shownIds)
+                                  Builder(
+                                    builder: (_) {
+                                      final name =
+                                          ((nameById[cid] ?? cid)
+                                              .trim()
+                                              .isEmpty)
+                                          ? cid
+                                          : (nameById[cid] ?? cid);
+
+                                      final extras =
+                                          _extrasForClientAgainstBaseMap(
+                                            cid,
+                                            baseMap,
+                                          );
+                                      final hasExtras = extras.values.any(
+                                        (list) => list.isNotEmpty,
+                                      );
+
+                                      final chipBg = hasExtras
+                                          ? Colors.orange.shade50
+                                          : (replaceMode ? Colors.white : null);
+
+                                      final avatar = hasExtras
+                                          ? const Icon(
+                                              Icons.add_circle_outline,
+                                              size: 16,
+                                            )
+                                          : null;
+
+                                      final Widget chip = replaceMode
+                                          ? InputChip(
+                                              label: Text(
+                                                name,
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                              avatar: avatar,
+                                              deleteIcon: const Icon(
+                                                Icons.close,
+                                                size: 18,
+                                              ),
+                                              onDeleted: () =>
+                                                  removeClientFromThisSet(cid),
+                                              visualDensity:
+                                                  VisualDensity.compact,
+                                              backgroundColor: chipBg,
+                                              shape: RoundedRectangleBorder(
+                                                borderRadius:
+                                                    BorderRadius.circular(999),
+                                                side: const BorderSide(
+                                                  color: Colors.black12,
+                                                ),
+                                              ),
+                                            )
+                                          : Chip(
+                                              label: Text(
+                                                name,
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                              avatar: avatar,
+                                              visualDensity:
+                                                  VisualDensity.compact,
+                                              backgroundColor: chipBg,
+                                            );
+
+                                      if (!hasExtras) return chip;
+
+                                      return Tooltip(
+                                        message: _extrasTooltipText(extras),
+                                        child: chip,
+                                      );
+                                    },
+                                  ),
+
+                                if (!replaceMode && remaining > 0)
+                                  Chip(
+                                    label: Text('+$remaining more'),
+                                    visualDensity: VisualDensity.compact,
+                                  ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Close'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  // ======================================================
+  // ⭐ EDIT/REPLACE ONE MEAL SET BY PICKING NEW DISHES
+  // ======================================================
+  Future<void> _openEditMealSetDialog(_MealSetGroup setGroup) async {
+    final Map<int, List<_DishEdit>> draft = {
+      for (int m = 1; m <= 4; m++)
+        m: (setGroup.templateMeals[m] ?? const <_DishEdit>[])
+            .map(
+              (d) => _DishEdit(
+                dishId: d.dishId,
+                servings: d.servings,
+                preset: d.preset,
+              ),
+            )
+            .toList(),
+    };
+
+    // Always keep at least one row visible per meal
+    for (int m = 1; m <= 4; m++) {
+      if (draft[m]!.isEmpty) {
+        draft[m]!.add(_DishEdit(dishId: '', servings: 1, preset: 'Normal'));
+      }
+    }
+
+    await showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setDlg) {
+            Widget dishRow(int meal, int idx) {
+              final d = draft[meal]![idx];
+
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Row(
+                  children: [
+                    Expanded(
+                      flex: 4,
+                      child: InkWell(
+                        onTap: () async {
+                          final picked = await _pickDishForMealDialog(meal);
+                          if (picked == null) return;
+
+                          setDlg(() {
+                            draft[meal]![idx] = d.copyWith(
+                              dishId: picked['id'].toString(),
+                            );
+                          });
+                        },
+                        child: InputDecorator(
+                          decoration: const InputDecoration(
+                            border: OutlineInputBorder(),
+                            isDense: true,
+                            labelText: 'Dish',
+                          ),
+                          child: Text(
+                            d.dishId.isEmpty
+                                ? 'Tap to choose'
+                                : _dishNameQuick(d.dishId),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+
+                    // Servings stepper (no TextEditingController problems)
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          tooltip: 'Decrease servings',
+                          icon: const Icon(Icons.remove),
+                          onPressed: (d.servings <= 1)
+                              ? null
+                              : () => setDlg(() {
+                                  draft[meal]![idx] = d.copyWith(
+                                    servings: d.servings - 1,
+                                  );
+                                }),
+                        ),
+                        Text(
+                          '${d.servings}',
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        IconButton(
+                          tooltip: 'Increase servings',
+                          icon: const Icon(Icons.add),
+                          onPressed: () => setDlg(() {
+                            draft[meal]![idx] = d.copyWith(
+                              servings: d.servings + 1,
+                            );
+                          }),
+                        ),
+                      ],
+                    ),
+
+                    const SizedBox(width: 8),
+
+                    SizedBox(
+                      width: 170,
+                      child: DropdownButtonFormField<String>(
+                        value: _presets.contains(d.preset)
+                            ? d.preset
+                            : 'Normal',
+                        isDense: true,
+                        decoration: const InputDecoration(
+                          border: OutlineInputBorder(),
+                          labelText: 'Preset',
+                          isDense: true,
+                        ),
+                        items: _presets
+                            .map(
+                              (p) => DropdownMenuItem(value: p, child: Text(p)),
+                            )
+                            .toList(),
+                        onChanged: (v) {
+                          if (v == null) return;
+                          setDlg(() {
+                            draft[meal]![idx] = d.copyWith(preset: v);
+                          });
+                        },
+                      ),
+                    ),
+
+                    IconButton(
+                      icon: const Icon(Icons.delete_outline),
+                      tooltip: 'Remove this dish',
+                      onPressed: () => setDlg(() {
+                        draft[meal]!.removeAt(idx);
+                        if (draft[meal]!.isEmpty) {
+                          draft[meal]!.add(
+                            _DishEdit(
+                              dishId: '',
+                              servings: 1,
+                              preset: 'Normal',
+                            ),
+                          );
+                        }
+                      }),
+                    ),
+                  ],
+                ),
+              );
+            }
+
+            Widget mealBlock(int meal) {
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Text(
+                          _menuMealLabel(meal),
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 13,
+                          ),
+                        ),
+                        const Spacer(),
+                        TextButton.icon(
+                          icon: const Icon(Icons.add),
+                          label: const Text('Add dish'),
+                          onPressed: () => setDlg(() {
+                            draft[meal]!.add(
+                              _DishEdit(
+                                dishId: '',
+                                servings: 1,
+                                preset: 'Normal',
+                              ),
+                            );
+                          }),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    for (int i = 0; i < draft[meal]!.length; i++)
+                      dishRow(meal, i),
+                  ],
+                ),
+              );
+            }
+
+            return AlertDialog(
+              title: Text(
+                'Replace Set (${setGroup.clientIds.length} clients)',
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+              content: SizedBox(
+                width: 900,
+                height: 580,
+                child: SingleChildScrollView(
+                  child: Column(
+                    children: [
+                      mealBlock(1),
+                      mealBlock(2),
+                      mealBlock(3),
+                      mealBlock(4),
+                    ],
+                  ),
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Cancel'),
+                ),
+                ElevatedButton.icon(
+                  icon: const Icon(Icons.check),
+                  label: const Text('Apply'),
+                  onPressed: () {
+                    // Clean empty rows
+                    final cleaned = <int, List<_DishEdit>>{
+                      for (int m = 1; m <= 4; m++)
+                        m: draft[m]!
+                            .where((d) => d.dishId.isNotEmpty && d.servings > 0)
+                            .map(
+                              (d) => _DishEdit(
+                                dishId: d.dishId,
+                                servings: d.servings,
+                                preset: d.preset,
+                              ),
+                            )
+                            .toList(),
+                    };
+
+                    final hasAny = cleaned.values
+                        .expand((list) => list)
+                        .any((d) => d.dishId.isNotEmpty);
+
+                    if (!hasAny) {
+                      _toast('Pick at least one dish before applying.');
+                      return;
+                    }
+
+                    setState(() {
+                      for (final cid in setGroup.clientIds) {
+                        _clientMeals.putIfAbsent(cid, () => {});
+                        final meals = _clientMeals[cid]!;
+
+                        for (int m = 1; m <= 4; m++) {
+                          meals.putIfAbsent(m, () => _MealEdit());
+                          meals[m]!.dishes
+                            ..clear()
+                            ..addAll(
+                              cleaned[m]!.map(
+                                (d) => _DishEdit(
+                                  dishId: d.dishId,
+                                  servings: d.servings,
+                                  preset: d.preset,
+                                ),
+                              ),
+                            );
+                        }
+                      }
+                      _dirty = true;
+                    });
+
+                    _recomputeMenuCounts();
+                    Navigator.pop(ctx);
+                    _toast(
+                      'Meal set replaced for ${setGroup.clientIds.length} clients',
+                    );
+                  },
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  // ======================================================
   // RECOMPUTE MENU DISH COUNTS FROM _clientMeals
   // ======================================================
   Future<void> _recomputeMenuCounts() async {
@@ -5320,7 +7177,24 @@ class _DietChartPageState extends State<DietChartPage> {
           .from('day_menus')
           .upsert(payload, onConflict: 'plan_date,dish_id');
     } catch (e) {
-      debugPrint('⚠️ day_menus sync failed: $e');
+      debugPrint('⚠️ day_menus sync failed (with meal_number): $e');
+
+      // Backward compatible fallback (if meal_number column doesn't exist)
+      try {
+        final fallback = _dayMenuDishIds.map((dishId) {
+          return {
+            'plan_date': dateStr,
+            'dish_id': dishId,
+            'servings': counts[dishId] ?? 0,
+          };
+        }).toList();
+
+        await _sb
+            .from('day_menus')
+            .upsert(fallback, onConflict: 'plan_date,dish_id');
+      } catch (e2) {
+        debugPrint('⚠️ day_menus sync failed (fallback): $e2');
+      }
     }
   } // ======================================================
 
@@ -5717,6 +7591,14 @@ class _ClientTotals {
   factory _ClientTotals.empty() =>
       _ClientTotals(calories: 0, protein: 0, carbs: 0, fat: 0, cost: 0);
 }
+
+class _MealSet {
+  final String key;
+  final Map<int, List<_DishEdit>> meals; // mealNumber -> dishes
+  final List<String> clientIds;
+
+  _MealSet({required this.key, required this.meals, required this.clientIds});
+}
 // ======================================================
 // ⭐ MEAL SET DATA CLASSES
 // ======================================================
@@ -5805,17 +7687,15 @@ class _MealSetDef {
 }
 
 class _MealSetGroup {
-  final String signature;
-  final _MealSetDef def;
+  final String key;
+  final Map<int, List<_DishEdit>> templateMeals;
   final List<String> clientIds;
 
   _MealSetGroup({
-    required this.signature,
-    required this.def,
+    required this.key,
+    required this.templateMeals,
     required this.clientIds,
   });
-
-  int get count => clientIds.length;
 }
 
 class _MealSetTemplate {
@@ -5829,5 +7709,19 @@ class _MealSetTemplate {
     required this.name,
     required this.def,
     this.createdAt,
+  });
+}
+
+class _MealSetClientPlan {
+  final String clientId;
+  final Map<int, List<_DishEdit>> templateMeals;
+  final Map<int, Map<String, int>> tokenMap;
+  final int weight;
+
+  _MealSetClientPlan({
+    required this.clientId,
+    required this.templateMeals,
+    required this.tokenMap,
+    required this.weight,
   });
 }

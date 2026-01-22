@@ -1,5 +1,5 @@
 // ======================================================
-// DELIVERY REPORT PAGE — SEARCHABLE + PDF EXPORT + 2 VIEWS
+// DELIVERY REPORT PAGE — SEARCHABLE + PDF EXPORT + 3 VIEWS
 // ======================================================
 
 import 'dart:html' as html; // Web download API
@@ -13,6 +13,41 @@ import 'package:pdf/widgets.dart' as pw;
 
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+
+enum _ReportView { detailed, compact, mealSets }
+
+class _DishLine {
+  final String dishId;
+  final int servings;
+  final String preset;
+
+  const _DishLine({
+    required this.dishId,
+    required this.servings,
+    required this.preset,
+  });
+}
+
+class _SetClientInfo {
+  final String name;
+  final String notes;
+
+  const _SetClientInfo({required this.name, required this.notes});
+
+  bool get hasNotes => notes.trim().isNotEmpty;
+}
+
+class _MealSetReportGroup {
+  final String key;
+  final Map<int, List<_DishLine>> meals; // template meals per client
+  final List<_SetClientInfo> clients;
+
+  _MealSetReportGroup({
+    required this.key,
+    required this.meals,
+    required this.clients,
+  });
+}
 
 class DeliveryReportPage extends StatefulWidget {
   final DateTime date;
@@ -32,6 +67,7 @@ class DeliveryReportPage extends StatefulWidget {
 
 class _DeliveryReportPageState extends State<DeliveryReportPage> {
   final _sb = Supabase.instance.client;
+
   // ⭐ Preset email groups
   final Map<String, String> _emailPresets = {
     'Writers': 'writer1@email.com, writer2@email.com',
@@ -40,7 +76,7 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
   };
 
   String _search = '';
-  bool _compactMode = false; // ⭐ toggle views
+  _ReportView _view = _ReportView.detailed; // ⭐ 3 views now
   String? _selectedEmailPreset;
 
   // ✅ Saved recipients
@@ -51,7 +87,6 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
   void initState() {
     super.initState();
     _loadSavedRecipients();
-    // ⭐ Default email preset
     _selectedEmailPreset = 'Writers';
   }
 
@@ -86,6 +121,18 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
 
   String get _dateStr => DateFormat('yyyy-MM-dd').format(widget.date);
 
+  String get _reportTitle {
+    return _view == _ReportView.mealSets
+        ? 'Meal Set Delivery Report – $_dateStr'
+        : 'Delivery Report – $_dateStr';
+  }
+
+  String get _pdfFileName {
+    return _view == _ReportView.mealSets
+        ? 'meal-set-delivery-report-$_dateStr.pdf'
+        : 'delivery-report-$_dateStr.pdf';
+  }
+
   // ======================================================
   // FILTER CLIENTS
   // ======================================================
@@ -107,6 +154,131 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
     );
   }
 
+  // ======================================================
+  // PRESET HELPERS
+  // ======================================================
+  bool _isNormalPreset(String preset) {
+    final p = preset.trim().toLowerCase();
+    return p.isEmpty || p == 'normal';
+  }
+
+  String _presetSuffix(String preset) {
+    final p = preset.trim();
+    if (_isNormalPreset(p)) return '';
+    return ' ($p)';
+  }
+
+  // For grouping keys: treat empty + "Normal" as the same thing
+  String _normalizePresetForKey(String preset) {
+    final p = preset.trim();
+    if (_isNormalPreset(p)) return '';
+    return p;
+  }
+
+  // ======================================================
+  // MEAL SET GROUPING (FROM DELIVERY REPORT DATA)
+  // ======================================================
+  List<_DishLine> _dishLinesFromMeal(dynamic meal) {
+    final out = <_DishLine>[];
+    if (meal == null) return out;
+
+    final dishes = meal.dishes as List;
+    for (final d in dishes) {
+      final dishId = (d.dishId ?? '').toString();
+      if (dishId.trim().isEmpty) continue;
+
+      final servings = int.tryParse(d.servings.toString()) ?? 0;
+      if (servings <= 0) continue;
+
+      final preset = (d.preset ?? '').toString();
+
+      out.add(_DishLine(dishId: dishId, servings: servings, preset: preset));
+    }
+    return out;
+  }
+
+  String _mealSetKeyFromMeals(Map? meals) {
+    final parts = <String>[];
+
+    for (final mealNum in [1, 2, 3, 4]) {
+      final meal = meals?[mealNum];
+      final dishLines = meal == null
+          ? const <_DishLine>[]
+          : _dishLinesFromMeal(meal);
+
+      final tokens = dishLines.map((dl) {
+        final presetKey = _normalizePresetForKey(dl.preset);
+        return '${dl.dishId}^${dl.servings}^$presetKey';
+      }).toList()..sort();
+
+      parts.add('M$mealNum:${tokens.join(",")}');
+    }
+
+    return parts.join('|');
+  }
+
+  List<_MealSetReportGroup> get _mealSetGroups {
+    final Map<String, Map<int, List<_DishLine>>> mealsByKey = {};
+    final Map<String, List<_SetClientInfo>> clientsByKey = {};
+
+    for (final row in _filtered) {
+      final client = row['client'] as Map<String, dynamic>;
+      final name = (client['full_name'] ?? 'Unnamed').toString();
+      final notes = (row['notes'] ?? '').toString();
+
+      final meals = row['meals'] as Map?;
+      final key = _mealSetKeyFromMeals(meals);
+
+      if (!mealsByKey.containsKey(key)) {
+        final template = <int, List<_DishLine>>{};
+        for (final mealNum in [1, 2, 3, 4]) {
+          final meal = meals?[mealNum];
+          template[mealNum] = meal == null
+              ? <_DishLine>[]
+              : _dishLinesFromMeal(meal);
+        }
+        mealsByKey[key] = template;
+        clientsByKey[key] = <_SetClientInfo>[];
+      }
+
+      clientsByKey[key]!.add(_SetClientInfo(name: name, notes: notes));
+    }
+
+    final groups = mealsByKey.entries.map((e) {
+      final clients = clientsByKey[e.key] ?? <_SetClientInfo>[];
+
+      clients.sort(
+        (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+      );
+
+      return _MealSetReportGroup(key: e.key, meals: e.value, clients: clients);
+    }).toList();
+
+    groups.sort((a, b) {
+      final byCount = b.clients.length.compareTo(a.clients.length);
+      if (byCount != 0) return byCount;
+      return a.key.compareTo(b.key);
+    });
+
+    return groups;
+  }
+
+  String _mealLineText(int mealNum, List<_DishLine> dishLines) {
+    if (dishLines.isEmpty) return "-";
+
+    return dishLines
+        .map((dl) {
+          final dish = _dishById(dl.dishId);
+          final name = (dish?['name'] ?? "Unnamed").toString();
+          final preset = _presetSuffix(dl.preset);
+          return "$name ×${dl.servings}$preset";
+        })
+        .join(", ");
+  }
+
+  // ======================================================
+  // PDF BUILDING
+  // ======================================================
   Future<Uint8List> _buildPdfBytes() async {
     final pdf = pw.Document();
 
@@ -114,22 +286,119 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
       pw.MultiPage(
         pageFormat: PdfPageFormat.a4,
         margin: const pw.EdgeInsets.all(24),
-        build: (context) => [
-          pw.Text(
-            'Delivery Report – $_dateStr',
-            style: pw.TextStyle(fontSize: 22, fontWeight: pw.FontWeight.bold),
-          ),
-          pw.SizedBox(height: 16),
-          ..._filtered.map(_buildClientBlockPdf),
-        ],
+        build: (context) {
+          final widgets = <pw.Widget>[
+            pw.Text(
+              _reportTitle,
+              style: pw.TextStyle(fontSize: 22, fontWeight: pw.FontWeight.bold),
+            ),
+            pw.SizedBox(height: 16),
+          ];
+
+          if (_view == _ReportView.mealSets) {
+            final groups = _mealSetGroups;
+            for (int i = 0; i < groups.length; i++) {
+              widgets.add(_buildMealSetBlockPdf(groups[i], i + 1));
+              widgets.add(pw.SizedBox(height: 12));
+            }
+          } else {
+            widgets.addAll(_filtered.map(_buildClientBlockPdf));
+          }
+
+          return widgets;
+        },
       ),
     );
 
     return pdf.save();
   }
 
+  pw.Widget _buildMealSetBlockPdf(_MealSetReportGroup g, int setNo) {
+    final clientsWithNotes = g.clients.where((c) => c.hasNotes).toList();
+
+    pw.Widget mealSection(int mealNum) {
+      final dishLines = g.meals[mealNum] ?? const <_DishLine>[];
+      if (dishLines.isEmpty) return pw.SizedBox.shrink();
+
+      final label = (mealNum == 4) ? "Snack / Other" : "Meal $mealNum";
+
+      return pw.Column(
+        crossAxisAlignment: pw.CrossAxisAlignment.start,
+        children: [
+          pw.Text(
+            label,
+            style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 12),
+          ),
+          ...dishLines.map((dl) {
+            final dish = _dishById(dl.dishId);
+            final name = (dish?['name'] ?? "Unnamed").toString();
+
+            final preset = _isNormalPreset(dl.preset)
+                ? ""
+                : " (${dl.preset.trim()})";
+
+            return pw.Padding(
+              padding: const pw.EdgeInsets.only(left: 10, bottom: 2),
+              child: pw.Text(
+                "• $name ×${dl.servings}$preset",
+                style: pw.TextStyle(fontSize: 11),
+              ),
+            );
+          }),
+          pw.SizedBox(height: 6),
+        ],
+      );
+    }
+
+    return pw.Container(
+      padding: const pw.EdgeInsets.all(10),
+      decoration: pw.BoxDecoration(
+        border: pw.Border.all(color: PdfColors.grey400),
+        borderRadius: pw.BorderRadius.circular(6),
+      ),
+      child: pw.Column(
+        crossAxisAlignment: pw.CrossAxisAlignment.start,
+        children: [
+          pw.Text(
+            "Set $setNo — ${g.clients.length} clients",
+            style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold),
+          ),
+          pw.SizedBox(height: 6),
+          mealSection(1),
+          mealSection(2),
+          mealSection(3),
+          mealSection(4),
+          pw.SizedBox(height: 6),
+          pw.Text(
+            "Clients:",
+            style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold),
+          ),
+          pw.SizedBox(height: 4),
+          pw.Text(
+            g.clients.map((c) => c.name).join(", "),
+            style: pw.TextStyle(fontSize: 10),
+          ),
+          if (clientsWithNotes.isNotEmpty) ...[
+            pw.SizedBox(height: 8),
+            pw.Text(
+              "Client notes:",
+              style: pw.TextStyle(fontSize: 11, fontStyle: pw.FontStyle.italic),
+            ),
+            pw.SizedBox(height: 4),
+            ...clientsWithNotes.map(
+              (c) => pw.Text(
+                "• ${c.name}: ${c.notes}",
+                style: pw.TextStyle(fontSize: 9),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   // ======================================================
-  // PDF EXPORT (WEB SAFE)
+  // PDF EXPORT (WEB)
   // ======================================================
   Future<void> _exportPdf() async {
     final bytes = await _buildPdfBytes();
@@ -138,17 +407,18 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
     final url = html.Url.createObjectUrlFromBlob(blob);
 
     html.AnchorElement(href: url)
-      ..download = "delivery-report-$_dateStr.pdf"
+      ..download = _pdfFileName
       ..click();
 
     html.Url.revokeObjectUrl(url);
   }
 
+  // ======================================================
+  // EMAIL (Supabase Edge Function)
+  // ======================================================
   Future<void> _emailReport() async {
     final toCtrl = TextEditingController(text: _savedRecipientsRaw);
-    final subjectCtrl = TextEditingController(
-      text: 'Delivery Report – $_dateStr',
-    );
+    final subjectCtrl = TextEditingController(text: _reportTitle);
 
     final ok = await showDialog<bool>(
       context: context,
@@ -159,7 +429,6 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              // ⭐ EMAIL PRESET BUTTONS
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
@@ -178,9 +447,7 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
                   );
                 }).toList(),
               ),
-
               const SizedBox(height: 12),
-
               TextField(
                 controller: toCtrl,
                 maxLines: 3,
@@ -190,7 +457,6 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
                   border: OutlineInputBorder(),
                 ),
               ),
-
               const SizedBox(height: 12),
               TextField(
                 controller: subjectCtrl,
@@ -233,7 +499,6 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
 
     await _saveRecipientsRaw(raw);
 
-    // Progress UI
     showDialog(
       context: context,
       barrierDismissible: false,
@@ -258,14 +523,13 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
       final res = await _sb.functions.invoke(
         'send-delivery-report',
         body: {
-          'to': to, // list of emails
+          'to': to,
           'dateStr': _dateStr,
           'subject': subjectCtrl.text.trim(),
           'pdfBase64': pdfBase64,
         },
       );
 
-      // Close progress dialog
       if (mounted) Navigator.pop(context);
 
       if (res.status != 200) {
@@ -274,16 +538,16 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
       }
 
       _toast('Email sent ✅');
-      setState(() {
-        _selectedEmailPreset = null;
-      });
+      setState(() => _selectedEmailPreset = null);
     } catch (e) {
-      // Close progress dialog
       if (mounted) Navigator.pop(context);
       _toast('Email failed: $e');
     }
   }
 
+  // ======================================================
+  // PDF: CLIENT BLOCK (DETAILED/COMPACT EXPORT)
+  // ======================================================
   pw.Widget _buildClientBlockPdf(Map<String, dynamic> row) {
     final client = row['client'] as Map<String, dynamic>;
     final meals = row['meals'] as Map?;
@@ -321,11 +585,13 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
         );
 
         for (final d in dishes) {
-          final dish = _dishById(d.dishId);
+          final dish = _dishById(d.dishId.toString());
           final name = (dish?['name'] ?? "Unnamed").toString();
-          final preset = d.preset.toString().trim().isEmpty
+
+          final presetRaw = d.preset.toString();
+          final preset = _isNormalPreset(presetRaw)
               ? ""
-              : " (${d.preset})";
+              : " (${presetRaw.trim()})";
 
           children.add(
             pw.Padding(
@@ -369,10 +635,8 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
           ),
         ],
       ),
-
       body: Column(
         children: [
-          // SEARCH
           Padding(
             padding: const EdgeInsets.all(12),
             child: TextField(
@@ -383,34 +647,40 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
               onChanged: (v) => setState(() => _search = v),
             ),
           ),
-
-          // VIEW MODE SWITCH
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12),
             child: Row(
               children: [
                 ChoiceChip(
                   label: const Text("Detailed View"),
-                  selected: !_compactMode,
-                  onSelected: (v) => setState(() => _compactMode = false),
+                  selected: _view == _ReportView.detailed,
+                  onSelected: (_) =>
+                      setState(() => _view = _ReportView.detailed),
                 ),
                 const SizedBox(width: 12),
                 ChoiceChip(
                   label: const Text("Compact Table View"),
-                  selected: _compactMode,
-                  onSelected: (v) => setState(() => _compactMode = true),
+                  selected: _view == _ReportView.compact,
+                  onSelected: (_) =>
+                      setState(() => _view = _ReportView.compact),
+                ),
+                const SizedBox(width: 12),
+                ChoiceChip(
+                  label: const Text("Meal Set View"),
+                  selected: _view == _ReportView.mealSets,
+                  onSelected: (_) =>
+                      setState(() => _view = _ReportView.mealSets),
                 ),
               ],
             ),
           ),
-
           const SizedBox(height: 8),
-
-          // MAIN VIEW
           Expanded(
-            child: _compactMode
+            child: _view == _ReportView.detailed
+                ? _buildDetailedListView()
+                : _view == _ReportView.compact
                 ? _buildCompactTableView()
-                : _buildDetailedListView(),
+                : _buildMealSetView(),
           ),
         ],
       ),
@@ -418,7 +688,74 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
   }
 
   // ======================================================
-  // DETAILED VIEW (your original card layout)
+  // MEAL SET VIEW
+  // ======================================================
+  Widget _buildMealSetView() {
+    final groups = _mealSetGroups;
+
+    if (groups.isEmpty) {
+      return const Center(
+        child: Text("No meal sets found for the current filter."),
+      );
+    }
+
+    return ListView.builder(
+      itemCount: groups.length,
+      itemBuilder: (_, i) {
+        final g = groups[i];
+        final setNo = i + 1;
+
+        return Card(
+          margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  "Set $setNo — ${g.clients.length} clients",
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text("M1: ${_mealLineText(1, g.meals[1] ?? const [])}"),
+                Text("M2: ${_mealLineText(2, g.meals[2] ?? const [])}"),
+                Text("M3: ${_mealLineText(3, g.meals[3] ?? const [])}"),
+                Text("M4: ${_mealLineText(4, g.meals[4] ?? const [])}"),
+                const SizedBox(height: 10),
+                const Divider(height: 1),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: g.clients.map((c) {
+                    final chip = Chip(
+                      label: Text(c.name),
+                      avatar: c.hasNotes
+                          ? const Icon(Icons.info_outline, size: 16)
+                          : null,
+                      backgroundColor: c.hasNotes
+                          ? Colors.orange.shade50
+                          : null,
+                    );
+
+                    if (!c.hasNotes) return chip;
+
+                    return Tooltip(message: c.notes, child: chip);
+                  }).toList(),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  // ======================================================
+  // DETAILED VIEW
   // ======================================================
   Widget _buildDetailedListView() {
     return ListView.builder(
@@ -428,7 +765,7 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
   }
 
   // ======================================================
-  // COMPACT TABLE VIEW (NEW)
+  // COMPACT TABLE VIEW
   // ======================================================
   Widget _buildCompactTableView() {
     return ListView.builder(
@@ -448,11 +785,14 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
 
           return dishes
               .map((d) {
-                final dish = _dishById(d.dishId);
+                final dish = _dishById(d.dishId.toString());
                 final name = (dish?['name'] ?? "Unnamed").toString();
-                final preset = d.preset.toString().trim().isEmpty
+
+                final presetRaw = d.preset.toString();
+                final preset = _isNormalPreset(presetRaw)
                     ? ""
-                    : " (${d.preset})";
+                    : " (${presetRaw.trim()})";
+
                 return "$name ×${d.servings}$preset";
               })
               .join("\n");
@@ -465,7 +805,6 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // Client Name
                 SizedBox(
                   width: 160,
                   child: Text(
@@ -477,7 +816,6 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
                   ),
                 ),
                 const SizedBox(width: 12),
-
                 Expanded(child: Text(mealCell(1))),
                 Expanded(child: Text(mealCell(2))),
                 Expanded(child: Text(mealCell(3))),
@@ -491,7 +829,7 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
   }
 
   // ======================================================
-  // ORIGINAL CLIENT CARD (unchanged)
+  // CLIENT CARD (DETAILED UI)
   // ======================================================
   Widget _clientCard(Map<String, dynamic> row) {
     final client = row['client'] as Map<String, dynamic>;
@@ -523,6 +861,7 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
               ...[1, 2, 3, 4].map((meal) {
                 final m = meals[meal];
                 if (m == null) return const SizedBox.shrink();
+
                 final dishes = m.dishes as List;
                 if (dishes.isEmpty) return const SizedBox.shrink();
 
@@ -536,16 +875,17 @@ class _DeliveryReportPageState extends State<DeliveryReportPage> {
                       style: const TextStyle(fontWeight: FontWeight.bold),
                     ),
                     ...dishes.map((d) {
-                      final dish = _dishById(d.dishId);
+                      final dish = _dishById(d.dishId.toString());
                       final name = (dish?['name'] ?? "Unnamed").toString();
-                      final preset = d.preset.toString();
+                      final preset = d.preset.toString().trim();
+
                       return Padding(
                         padding: const EdgeInsets.only(left: 12, top: 2),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text("• $name ×${d.servings}"),
-                            if (preset.trim().isNotEmpty)
+                            if (!_isNormalPreset(preset))
                               Text(
                                 "Note: $preset",
                                 style: const TextStyle(
