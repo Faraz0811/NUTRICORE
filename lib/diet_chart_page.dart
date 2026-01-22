@@ -5677,88 +5677,102 @@ class _DietChartPageState extends State<DietChartPage> {
   List<_MealSetGroup> _computeMealSetsForCurrentFilters() {
     final baseClients = _filteredClientsBase;
 
-    final plans = <_MealSetClientPlan>[];
+    // name map for nice sorting
+    final nameById = <String, String>{};
+    for (final c in baseClients) {
+      final cid = (c['id'] ?? '').toString();
+      final nm = (c['name'] ?? '').toString();
+      if (cid.isEmpty) continue;
+      nameById[cid] = nm.isEmpty ? cid : nm;
+    }
 
+    // Only clients that actually have meals (sets are derived from meal assignments)
+    final allWithMeals = <String>[];
     for (final c in baseClients) {
       final cid = (c['id'] ?? '').toString();
       if (cid.isEmpty) continue;
+      if (_clientHasAnyAssignedDishes(cid)) allWithMeals.add(cid);
+    }
+    if (allWithMeals.isEmpty) return [];
 
+    // Candidate bases = unique "base keys" from existing client plans (ignores preset)
+    final exactClientsByKey = <String, List<String>>{};
+    final templateByKey = <String, Map<int, List<_DishEdit>>>{};
+
+    for (final cid in allWithMeals) {
       final meals = _clientMeals[cid];
       if (meals == null) continue;
 
-      // Candidate BASE template comes from this client's current meals
-      final templateMeals = _cloneMealTemplateFromMeals(meals);
+      final key = _baseMealSetKeyFromMealsForSets(meals);
+      exactClientsByKey.putIfAbsent(key, () => []).add(cid);
+      templateByKey.putIfAbsent(
+        key,
+        () => _cloneBaseTemplateFromClientMealsForSets(meals),
+      );
+    }
 
-      final hasAnyDish = templateMeals.values
-          .expand((list) => list)
-          .any((d) => d.dishId.isNotEmpty && d.servings > 0);
+    // Sort bases: biggest exact group first, then simpler templates first
+    final keys = exactClientsByKey.keys.toList();
+    keys.sort((a, b) {
+      final ac = exactClientsByKey[a]!.length;
+      final bc = exactClientsByKey[b]!.length;
+      if (bc != ac) return bc.compareTo(ac);
 
-      if (!hasAnyDish) continue;
+      final asz = _templateDishLineCountForSets(templateByKey[a]!);
+      final bsz = _templateDishLineCountForSets(templateByKey[b]!);
+      if (asz != bsz) return asz.compareTo(bsz);
 
-      final tokenMap = _tokenServingsFromClientMeals(cid);
+      return a.compareTo(b);
+    });
 
-      plans.add(
-        _MealSetClientPlan(
-          clientId: cid,
+    final unassigned = allWithMeals.toSet();
+    final groups = <_MealSetGroup>[];
+
+    // Greedy assignment: assign any client whose plan contains the base template
+    for (final key in keys) {
+      if (unassigned.isEmpty) break;
+
+      final templateMeals = templateByKey[key]!;
+      final matched = <String>[];
+
+      for (final cid in unassigned) {
+        if (_clientMatchesBaseTemplateForSets(cid, templateMeals)) {
+          matched.add(cid);
+        }
+      }
+
+      if (matched.isEmpty) continue;
+
+      matched.sort((a, b) => (nameById[a] ?? a).compareTo(nameById[b] ?? b));
+
+      groups.add(
+        _MealSetGroup(
+          key: key,
           templateMeals: templateMeals,
-          tokenMap: tokenMap,
-          weight: _planWeight(tokenMap),
+          clientIds: matched,
+        ),
+      );
+
+      unassigned.removeAll(matched);
+    }
+
+    // Any leftovers become their own single-client set
+    for (final cid in unassigned) {
+      final meals = _clientMeals[cid];
+      if (meals == null) continue;
+
+      final templateMeals = _cloneBaseTemplateFromClientMealsForSets(meals);
+      groups.add(
+        _MealSetGroup(
+          key: 'solo:$cid',
+          templateMeals: templateMeals,
+          clientIds: [cid],
         ),
       );
     }
 
-    // ✅ Smallest plans first = base clients create a set before extras join it
-    plans.sort((a, b) => a.weight.compareTo(b.weight));
-
-    final groups = <_MealSetGroup>[];
-
-    // groupKey -> base token map + weight (for fast containment checks)
-    final Map<String, Map<int, Map<String, int>>> baseMapByKey = {};
-    final Map<String, int> baseWeightByKey = {};
-
-    for (final p in plans) {
-      String? bestKey;
-      int bestWeight = -1;
-
-      // Find the most "specific" base set this client contains
-      for (final g in groups) {
-        final baseMap = baseMapByKey[g.key]!;
-        if (_clientContainsBaseTemplate(p.tokenMap, baseMap)) {
-          final w = baseWeightByKey[g.key] ?? 0;
-          if (w > bestWeight) {
-            bestWeight = w;
-            bestKey = g.key;
-          }
-        }
-      }
-
-      if (bestKey == null) {
-        // Create new BASE set
-        final key = _mealSetKeyFromTemplateMeals(p.templateMeals);
-        final baseMap = _tokenServingsFromTemplateMeals(p.templateMeals);
-
-        final newGroup = _MealSetGroup(
-          key: key,
-          templateMeals: p.templateMeals,
-          clientIds: <String>[p.clientId],
-        );
-
-        groups.add(newGroup);
-        baseMapByKey[key] = baseMap;
-        baseWeightByKey[key] = _planWeight(baseMap);
-      } else {
-        final g = groups.firstWhere((x) => x.key == bestKey);
-        g.clientIds.add(p.clientId);
-      }
-    }
-
-    // Biggest sets first (like your current behavior)
-    groups.sort((a, b) {
-      final byCount = b.clientIds.length.compareTo(a.clientIds.length);
-      if (byCount != 0) return byCount;
-      return a.key.compareTo(b.key);
-    });
-
+    // Sort final sets by size (largest first)
+    groups.sort((a, b) => b.clientIds.length.compareTo(a.clientIds.length));
     return groups;
   }
 
@@ -5782,6 +5796,179 @@ class _DietChartPageState extends State<DietChartPage> {
     }
 
     return parts.join('|');
+  }
+  // ------------------------------
+  // Base meal-set helpers (ignore extras)
+  // ------------------------------
+
+  bool _isNormalPresetForSets(String preset) {
+    final p = preset.trim().toLowerCase();
+    return p.isEmpty || p == 'normal';
+  }
+
+  String _presetSuffixForSets(String preset) {
+    return _isNormalPresetForSets(preset) ? '' : ' (${preset.trim()})';
+  }
+
+  Map<String, int> _sumServingsByDishIdForSets(List<_DishEdit> dishes) {
+    final out = <String, int>{};
+    for (final d in dishes) {
+      if (d.dishId.trim().isEmpty) continue;
+      if (d.servings <= 0) continue;
+      out[d.dishId] = (out[d.dishId] ?? 0) + d.servings;
+    }
+    return out;
+  }
+
+  String _baseMealSetKeyFromMealsForSets(Map<int, _MealEdit> meals) {
+    // Like a signature, BUT ignores preset so preset differences don't create new sets.
+    final parts = <String>[];
+    for (int m = 1; m <= 4; m++) {
+      final dishMap = _sumServingsByDishIdForSets(meals[m]?.dishes ?? const []);
+      final tokens = dishMap.entries.map((e) => '${e.key}^${e.value}').toList()
+        ..sort();
+      parts.add('M$m:${tokens.join(",")}');
+    }
+    return parts.join('|');
+  }
+
+  Map<int, List<_DishEdit>> _cloneBaseTemplateFromClientMealsForSets(
+    Map<int, _MealEdit> meals,
+  ) {
+    // Build a "base template" from a client's current meals, summing duplicates.
+    // Preset is forced to Normal here, because presets are treated as per-client extras/notes.
+    final out = <int, List<_DishEdit>>{};
+    for (int m = 1; m <= 4; m++) {
+      final summed = _sumServingsByDishIdForSets(meals[m]?.dishes ?? const []);
+      final list = summed.entries
+          .map(
+            (e) =>
+                _DishEdit(dishId: e.key, servings: e.value, preset: 'Normal'),
+          )
+          .toList();
+
+      list.sort(
+        (a, b) => _dishNameQuick(
+          a.dishId,
+        ).toLowerCase().compareTo(_dishNameQuick(b.dishId).toLowerCase()),
+      );
+
+      out[m] = list;
+    }
+    return out;
+  }
+
+  int _templateDishLineCountForSets(Map<int, List<_DishEdit>> templateMeals) {
+    int n = 0;
+    for (int m = 1; m <= 4; m++) {
+      n += (templateMeals[m] ?? const []).length;
+    }
+    return n;
+  }
+
+  bool _clientMatchesBaseTemplateForSets(
+    String clientId,
+    Map<int, List<_DishEdit>> templateMeals,
+  ) {
+    final clientMeals = _clientMeals[clientId];
+    if (clientMeals == null) return false;
+
+    for (int m = 1; m <= 4; m++) {
+      final baseTotals = _sumServingsByDishIdForSets(
+        templateMeals[m] ?? const [],
+      );
+      final clientTotals = _sumServingsByDishIdForSets(
+        clientMeals[m]?.dishes ?? const [],
+      );
+
+      for (final e in baseTotals.entries) {
+        final have = clientTotals[e.key] ?? 0;
+        if (have < e.value) return false; // missing base requirement
+      }
+    }
+    return true;
+  }
+
+  List<String> _clientExtrasVsBaseTemplateForSets(
+    String clientId,
+    Map<int, List<_DishEdit>> templateMeals,
+  ) {
+    final clientMeals = _clientMeals[clientId];
+    if (clientMeals == null) return const [];
+
+    final out = <String>[];
+
+    for (int m = 1; m <= 4; m++) {
+      final baseTotals = _sumServingsByDishIdForSets(
+        templateMeals[m] ?? const [],
+      );
+      final clientDishes = clientMeals[m]?.dishes ?? const [];
+      final clientTotals = _sumServingsByDishIdForSets(clientDishes);
+
+      // 1) Extra servings for base dishes
+      for (final e in baseTotals.entries) {
+        final have = clientTotals[e.key] ?? 0;
+        final extra = have - e.value;
+        if (extra > 0) {
+          out.add('M$m: +$extra × ${_dishNameQuick(e.key)}');
+        }
+      }
+
+      // 2) Extra dishes (not in base)
+      for (final e in clientTotals.entries) {
+        if (!baseTotals.containsKey(e.key)) {
+          // Determine a representative preset (first occurrence) for suffix
+          final preset = clientDishes
+              .firstWhere(
+                (d) => d.dishId == e.key,
+                orElse: () => _DishEdit(
+                  dishId: e.key,
+                  servings: e.value,
+                  preset: 'Normal',
+                ),
+              )
+              .preset;
+          out.add(
+            'M$m: ${_dishNameQuick(e.key)} × ${e.value}${_presetSuffixForSets(preset)}',
+          );
+        }
+      }
+
+      // 3) Preset notes for base dishes (so they don't create new sets)
+      final noted = <String>{};
+      for (final d in clientDishes) {
+        if (d.dishId.trim().isEmpty) continue;
+        if (!baseTotals.containsKey(d.dishId)) continue;
+        if (_isNormalPresetForSets(d.preset)) continue;
+
+        final key = 'M$m|${d.dishId}|${d.preset.trim()}';
+        if (noted.add(key)) {
+          out.add(
+            'M$m: ${_dishNameQuick(d.dishId)}${_presetSuffixForSets(d.preset)}',
+          );
+        }
+      }
+    }
+
+    return out;
+  }
+
+  String _baseMealSummaryInlineForSets(
+    List<_DishEdit> dishes, {
+    int maxItems = 2,
+  }) {
+    final clean = dishes
+        .where((d) => d.dishId.trim().isNotEmpty && d.servings > 0)
+        .toList();
+    if (clean.isEmpty) return '—';
+
+    final shown = clean
+        .take(maxItems)
+        .map((d) => '${_dishNameQuick(d.dishId)}×${d.servings}')
+        .toList();
+    final remaining = clean.length - shown.length;
+    if (remaining > 0) shown.add('+$remaining');
+    return shown.join('  ');
   }
 
   Map<int, List<_DishEdit>> _cloneMealTemplateFromMeals(
@@ -5884,16 +6071,16 @@ class _DietChartPageState extends State<DietChartPage> {
   }) async {
     String q = '';
 
+    // 0 = All, 1 = Empty only, 2 = Has meals only
+    int mode = 0;
+
     return showDialog<String>(
       context: context,
       builder: (ctx) {
         return StatefulBuilder(
           builder: (ctx, setSB) {
-            final filtered = candidates.where((c) {
+            bool matchesSearch(Map<String, dynamic> c) {
               final id = (c['id'] ?? '').toString();
-              if (id.isEmpty) return false;
-              if (excludeClientIds.contains(id)) return false;
-
               final name = (c['full_name'] ?? '').toString().toLowerCase();
               final notes = (c['preference_notes'] ?? '')
                   .toString()
@@ -5904,19 +6091,63 @@ class _DietChartPageState extends State<DietChartPage> {
               return name.contains(q) ||
                   notes.contains(q) ||
                   idLower.contains(q);
+            }
+
+            final filtered = candidates.where((c) {
+              final id = (c['id'] ?? '').toString();
+              if (id.isEmpty) return false;
+              if (excludeClientIds.contains(id)) return false;
+
+              // Search
+              if (!matchesSearch(c)) return false;
+
+              // Empty/Has-meals filter
+              final hasMeals = _clientHasAnyAssignedDishes(id);
+              if (mode == 1 && hasMeals) return false; // empty only
+              if (mode == 2 && !hasMeals) return false; // has meals only
+
+              return true;
             }).toList();
 
+            // Sort: EMPTY clients first, then alphabetically
             filtered.sort((a, b) {
+              final ida = (a['id'] ?? '').toString();
+              final idb = (b['id'] ?? '').toString();
+
+              final aHas = _clientHasAnyAssignedDishes(ida);
+              final bHas = _clientHasAnyAssignedDishes(idb);
+
+              if (aHas != bHas) {
+                // empty first
+                return aHas ? 1 : -1;
+              }
+
               final an = (a['full_name'] ?? '').toString().toLowerCase();
               final bn = (b['full_name'] ?? '').toString().toLowerCase();
               return an.compareTo(bn);
             });
 
+            String subtitleFor(String id) {
+              final hasMeals = _clientHasAnyAssignedDishes(id);
+              final setNo = currentSetByClient[id];
+
+              if (!hasMeals) {
+                return 'Empty plan (not in any set)';
+              }
+
+              if (setNo != null) {
+                return 'Currently: Set $setNo';
+              }
+
+              // Edge case: has meals but not in any set (should rarely happen)
+              return 'Has meals (unique / not in a set)';
+            }
+
             return AlertDialog(
               title: Text(title),
               content: SizedBox(
-                width: 520,
-                height: 520,
+                width: 560,
+                height: 560,
                 child: Column(
                   children: [
                     const Text(
@@ -5925,6 +6156,8 @@ class _DietChartPageState extends State<DietChartPage> {
                       style: TextStyle(fontSize: 12, color: Colors.black54),
                     ),
                     const SizedBox(height: 10),
+
+                    // Search
                     TextField(
                       decoration: const InputDecoration(
                         prefixIcon: Icon(Icons.search),
@@ -5936,7 +6169,41 @@ class _DietChartPageState extends State<DietChartPage> {
                         q = text.trim().toLowerCase();
                       }),
                     ),
+
                     const SizedBox(height: 10),
+
+                    // ✅ NEW: quick filter chips
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        ChoiceChip(
+                          label: const Text('All'),
+                          selected: mode == 0,
+                          onSelected: (_) => setSB(() => mode = 0),
+                        ),
+                        ChoiceChip(
+                          label: const Text('Empty only'),
+                          selected: mode == 1,
+                          onSelected: (_) => setSB(() => mode = 1),
+                        ),
+                        ChoiceChip(
+                          label: const Text('Has meals'),
+                          selected: mode == 2,
+                          onSelected: (_) => setSB(() => mode = 2),
+                        ),
+                        Text(
+                          '${filtered.length} shown',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: Colors.black54,
+                          ),
+                        ),
+                      ],
+                    ),
+
+                    const SizedBox(height: 10),
+
                     Expanded(
                       child: filtered.isEmpty
                           ? const Center(
@@ -5951,16 +6218,21 @@ class _DietChartPageState extends State<DietChartPage> {
                                 final c = filtered[i];
                                 final id = (c['id'] ?? '').toString();
                                 final name = (c['full_name'] ?? '').toString();
-
-                                final setNo = currentSetByClient[id];
-                                final subtitle = (setNo == null)
-                                    ? 'Currently: No meal set (empty plan)'
-                                    : 'Currently: Set $setNo';
+                                final hasMeals = _clientHasAnyAssignedDishes(
+                                  id,
+                                );
 
                                 return ListTile(
                                   dense: true,
                                   title: Text(name.isEmpty ? id : name),
-                                  subtitle: Text(subtitle),
+                                  subtitle: Text(subtitleFor(id)),
+                                  trailing: !hasMeals
+                                      ? Chip(
+                                          label: const Text('EMPTY'),
+                                          visualDensity: VisualDensity.compact,
+                                          backgroundColor: Colors.green.shade50,
+                                        )
+                                      : null,
                                   onTap: () => Navigator.pop(ctx, id),
                                 );
                               },
@@ -6558,6 +6830,9 @@ class _DietChartPageState extends State<DietChartPage> {
 
   // ======================================================
   // ⭐ MEAL SETS DIALOG (viewer + replace-mode)
+  // - Base meals shown horizontally
+  // - Clients shown as vertical numbered list
+  // - Extras shown next to each client (tooltip + inline)
   // ======================================================
   Future<void> _openMealSetsDialog({required bool replaceMode}) async {
     final initialSets = _computeMealSetsForCurrentFilters();
@@ -6603,28 +6878,45 @@ class _DietChartPageState extends State<DietChartPage> {
               );
             }
 
+            // Helper: nice display name
+            String displayName(String cid) {
+              final n = (nameById[cid] ?? cid).trim();
+              return n.isEmpty ? cid : n;
+            }
+
+            // Helper: strip "M#: " prefix from _mealSummaryLine
+            String baseMealText(int meal, List<_DishEdit> dishes) {
+              final line = _mealSummaryLine(meal, dishes);
+              final prefix = 'M$meal: ';
+              return line.startsWith(prefix)
+                  ? line.substring(prefix.length)
+                  : line;
+            }
+
             return AlertDialog(
               title: Text(replaceMode ? 'Replace meal set' : 'Meal sets'),
               content: SizedBox(
-                width: 760,
-                height: 560,
+                width: 920,
+                height: 600,
                 child: ListView.builder(
                   itemCount: sets.length,
                   itemBuilder: (_, i) {
                     final s = sets[i];
+
+                    // baseMap is used by your existing extras functions
                     final baseMap = _tokenServingsFromTemplateMeals(
                       s.templateMeals,
                     );
 
-                    // Sort client IDs by name (but keep IDs for delete action)
+                    // Sort client IDs by name
                     final idsSorted = List<String>.from(s.clientIds);
                     idsSorted.sort((a, b) {
-                      final an = (nameById[a] ?? a).toLowerCase();
-                      final bn = (nameById[b] ?? b).toLowerCase();
+                      final an = displayName(a).toLowerCase();
+                      final bn = displayName(b).toLowerCase();
                       return an.compareTo(bn);
                     });
 
-                    // In view-mode you can still shorten the list
+                    // View-mode short list
                     final shownIds = replaceMode
                         ? idsSorted
                         : idsSorted.take(18).toList();
@@ -6642,12 +6934,13 @@ class _DietChartPageState extends State<DietChartPage> {
                       setState(() {
                         _applyMealTemplateToClient(pickedId, s.templateMeals);
                         _dirty = true;
-                        _recomputeMenuCounts();
                       });
 
+                      _recomputeMenuCounts();
                       setDlg(() {}); // refresh dialog UI
+
                       _toast(
-                        'Moved ${(nameById[pickedId] ?? pickedId)} to Set ${i + 1} (press Save)',
+                        'Moved ${displayName(pickedId)} to Set ${i + 1} (press Save)',
                       );
                     }
 
@@ -6655,33 +6948,397 @@ class _DietChartPageState extends State<DietChartPage> {
                       setState(() {
                         _clearClientPlan(cid); // becomes "unassigned"
                         _dirty = true;
-                        _recomputeMenuCounts();
                       });
 
+                      _recomputeMenuCounts();
                       setDlg(() {}); // refresh dialog UI
+
                       _toast(
-                        'Removed ${(nameById[cid] ?? cid)} from Set ${i + 1} (plan cleared) — press Save',
+                        'Removed ${displayName(cid)} from Set ${i + 1} (plan cleared) — press Save',
+                      );
+                    }
+
+                    // ✅ NEW: Add extra directly from this popup
+                    Future<void> addExtraForClient(String cid) async {
+                      int meal = 4;
+                      String? dishId;
+                      int servings = 1;
+                      String preset = 'Normal';
+
+                      final ok = await showDialog<bool>(
+                        context: ctx,
+                        builder: (extraCtx) {
+                          return StatefulBuilder(
+                            builder: (extraCtx, setExtraDlg) {
+                              return AlertDialog(
+                                title: Text('Add extra — ${displayName(cid)}'),
+                                content: SizedBox(
+                                  width: 520,
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      DropdownButtonFormField<int>(
+                                        value: meal,
+                                        decoration: const InputDecoration(
+                                          labelText: 'Meal',
+                                          border: OutlineInputBorder(),
+                                          isDense: true,
+                                        ),
+                                        items: const [
+                                          DropdownMenuItem(
+                                            value: 1,
+                                            child: Text('Meal 1'),
+                                          ),
+                                          DropdownMenuItem(
+                                            value: 2,
+                                            child: Text('Meal 2'),
+                                          ),
+                                          DropdownMenuItem(
+                                            value: 3,
+                                            child: Text('Meal 3'),
+                                          ),
+                                          DropdownMenuItem(
+                                            value: 4,
+                                            child: Text('Meal 4 / Snack'),
+                                          ),
+                                        ],
+                                        onChanged: (v) {
+                                          if (v == null) return;
+                                          setExtraDlg(() => meal = v);
+                                        },
+                                      ),
+                                      const SizedBox(height: 10),
+                                      InkWell(
+                                        onTap: () async {
+                                          final picked =
+                                              await _pickDishForMealDialog(
+                                                meal,
+                                              );
+                                          if (picked == null) return;
+                                          setExtraDlg(() {
+                                            dishId = picked['id'].toString();
+                                          });
+                                        },
+                                        child: InputDecorator(
+                                          decoration: const InputDecoration(
+                                            labelText: 'Dish',
+                                            border: OutlineInputBorder(),
+                                            isDense: true,
+                                          ),
+                                          child: Text(
+                                            (dishId == null || dishId!.isEmpty)
+                                                ? 'Tap to choose'
+                                                : _dishNameQuick(dishId!),
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(height: 10),
+                                      Row(
+                                        children: [
+                                          const Text(
+                                            'Servings:',
+                                            style: TextStyle(
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 10),
+                                          IconButton(
+                                            icon: const Icon(Icons.remove),
+                                            onPressed: servings <= 1
+                                                ? null
+                                                : () => setExtraDlg(
+                                                    () => servings -= 1,
+                                                  ),
+                                          ),
+                                          Text(
+                                            '$servings',
+                                            style: const TextStyle(
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                          IconButton(
+                                            icon: const Icon(Icons.add),
+                                            onPressed: () => setExtraDlg(
+                                              () => servings += 1,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                      const SizedBox(height: 10),
+                                      DropdownButtonFormField<String>(
+                                        value: preset,
+                                        decoration: const InputDecoration(
+                                          labelText: 'Preset / note',
+                                          border: OutlineInputBorder(),
+                                          isDense: true,
+                                        ),
+                                        items: _presets
+                                            .map(
+                                              (p) => DropdownMenuItem<String>(
+                                                value: p,
+                                                child: Text(p),
+                                              ),
+                                            )
+                                            .toList(),
+                                        onChanged: (v) {
+                                          if (v == null) return;
+                                          setExtraDlg(() => preset = v);
+                                        },
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                actions: [
+                                  TextButton(
+                                    onPressed: () =>
+                                        Navigator.pop(extraCtx, false),
+                                    child: const Text('Cancel'),
+                                  ),
+                                  ElevatedButton(
+                                    onPressed:
+                                        (dishId == null || dishId!.isEmpty)
+                                        ? null
+                                        : () => Navigator.pop(extraCtx, true),
+                                    child: const Text('Add extra'),
+                                  ),
+                                ],
+                              );
+                            },
+                          );
+                        },
+                      );
+
+                      if (ok != true) return;
+                      if (dishId == null || dishId!.isEmpty) return;
+
+                      setState(() {
+                        _clientMeals.putIfAbsent(cid, () => {});
+                        _clientMeals[cid]!.putIfAbsent(meal, () => _MealEdit());
+
+                        _clientMeals[cid]![meal]!.dishes.add(
+                          _DishEdit(
+                            dishId: dishId!,
+                            servings: servings,
+                            preset: preset,
+                          ),
+                        );
+
+                        _dirty = true;
+                      });
+
+                      _recomputeMenuCounts();
+                      setDlg(() {}); // refresh dialog UI
+
+                      _toast(
+                        'Added extra for ${displayName(cid)} — press Save',
+                      );
+                    }
+
+                    // ------------------------------
+                    // Base meals row (horizontal)
+                    // ------------------------------
+                    Widget baseMealsRow() {
+                      Widget mealBox(int meal) {
+                        final dishes =
+                            s.templateMeals[meal] ?? const <_DishEdit>[];
+                        return Expanded(
+                          child: Container(
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: Colors.grey.shade50,
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: Colors.black12),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'M$meal',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                                const SizedBox(height: 6),
+                                Text(
+                                  baseMealText(meal, dishes),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      }
+
+                      return Row(
+                        children: [
+                          mealBox(1),
+                          const SizedBox(width: 8),
+                          mealBox(2),
+                          const SizedBox(width: 8),
+                          mealBox(3),
+                          const SizedBox(width: 8),
+                          mealBox(4),
+                        ],
+                      );
+                    }
+
+                    // ------------------------------
+                    // Clients column (vertical)
+                    // ------------------------------
+                    Widget clientsColumn() {
+                      return Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: Colors.black12),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Clients (${s.clientIds.length})',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            for (int idx = 0; idx < shownIds.length; idx++)
+                              Builder(
+                                builder: (_) {
+                                  final cid = shownIds[idx];
+                                  final nm = displayName(cid);
+
+                                  final extras = _extrasForClientAgainstBaseMap(
+                                    cid,
+                                    baseMap,
+                                  );
+                                  final hasExtras = extras.values.any(
+                                    (list) => list.isNotEmpty,
+                                  );
+
+                                  final tooltip = hasExtras
+                                      ? _extrasTooltipText(extras)
+                                      : '';
+                                  final inline = hasExtras
+                                      ? tooltip.replaceAll('\n', '  •  ').trim()
+                                      : '';
+
+                                  return Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 4,
+                                    ),
+                                    child: Row(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        SizedBox(
+                                          width: 28,
+                                          child: Text(
+                                            '${idx + 1}.',
+                                            style: const TextStyle(
+                                              fontSize: 12,
+                                              color: Colors.black54,
+                                            ),
+                                          ),
+                                        ),
+                                        Expanded(
+                                          flex: 3,
+                                          child: Text(
+                                            nm,
+                                            style: const TextStyle(
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          flex: 6,
+                                          child: hasExtras
+                                              ? Tooltip(
+                                                  message: tooltip,
+                                                  child: Text(
+                                                    inline,
+                                                    maxLines: 2,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: TextStyle(
+                                                      fontSize: 12,
+                                                      color: Colors
+                                                          .deepOrange
+                                                          .shade700,
+                                                      fontWeight:
+                                                          FontWeight.w600,
+                                                    ),
+                                                  ),
+                                                )
+                                              : const SizedBox.shrink(),
+                                        ),
+                                        if (replaceMode) ...[
+                                          IconButton(
+                                            tooltip:
+                                                'Add extra for this client',
+                                            icon: const Icon(
+                                              Icons.add_circle_outline,
+                                            ),
+                                            onPressed: () =>
+                                                addExtraForClient(cid),
+                                          ),
+                                          IconButton(
+                                            tooltip:
+                                                'Remove client (clears their meals)',
+                                            icon: const Icon(
+                                              Icons.close,
+                                              size: 18,
+                                            ),
+                                            onPressed: () =>
+                                                removeClientFromThisSet(cid),
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                  );
+                                },
+                              ),
+                            if (!replaceMode && remaining > 0)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 6),
+                                child: Text(
+                                  '+$remaining more clients…',
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    color: Colors.black54,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
                       );
                     }
 
                     return Card(
                       margin: const EdgeInsets.only(bottom: 10),
                       child: Padding(
-                        padding: const EdgeInsets.all(10),
+                        padding: const EdgeInsets.all(12),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
+                            // Header row
                             Row(
                               children: [
                                 Text(
                                   'Set ${i + 1} — ${s.clientIds.length} clients',
                                   style: const TextStyle(
-                                    fontWeight: FontWeight.w700,
+                                    fontWeight: FontWeight.w800,
                                   ),
                                 ),
                                 const Spacer(),
 
-                                // ✅ NEW: Add client (only in replaceMode to keep UI clean)
                                 if (replaceMode)
                                   IconButton(
                                     icon: const Icon(Icons.person_add_alt_1),
@@ -6715,130 +7372,27 @@ class _DietChartPageState extends State<DietChartPage> {
                                   ),
                               ],
                             ),
-                            const SizedBox(height: 6),
 
-                            Text(
-                              _mealSummaryLine(
-                                1,
-                                s.templateMeals[1] ?? const [],
-                              ),
-                            ),
-                            Text(
-                              _mealSummaryLine(
-                                2,
-                                s.templateMeals[2] ?? const [],
-                              ),
-                            ),
-                            Text(
-                              _mealSummaryLine(
-                                3,
-                                s.templateMeals[3] ?? const [],
-                              ),
-                            ),
-                            Text(
-                              _mealSummaryLine(
-                                4,
-                                s.templateMeals[4] ?? const [],
-                              ),
-                            ),
+                            const SizedBox(height: 10),
+
+                            // ✅ Base meals horizontal
+                            baseMealsRow(),
 
                             const SizedBox(height: 10),
 
                             if (replaceMode)
                               const Text(
-                                'Tip: tap × on a client to remove them (clears their meals).',
+                                'Tip: Extras stay in the same set and show next to the client.',
                                 style: TextStyle(
                                   fontSize: 11,
                                   color: Colors.black54,
                                 ),
                               ),
-                            if (replaceMode) const SizedBox(height: 6),
 
-                            Wrap(
-                              spacing: 6,
-                              runSpacing: -8,
-                              children: [
-                                for (final cid in shownIds)
-                                  Builder(
-                                    builder: (_) {
-                                      final name =
-                                          ((nameById[cid] ?? cid)
-                                              .trim()
-                                              .isEmpty)
-                                          ? cid
-                                          : (nameById[cid] ?? cid);
+                            if (replaceMode) const SizedBox(height: 8),
 
-                                      final extras =
-                                          _extrasForClientAgainstBaseMap(
-                                            cid,
-                                            baseMap,
-                                          );
-                                      final hasExtras = extras.values.any(
-                                        (list) => list.isNotEmpty,
-                                      );
-
-                                      final chipBg = hasExtras
-                                          ? Colors.orange.shade50
-                                          : (replaceMode ? Colors.white : null);
-
-                                      final avatar = hasExtras
-                                          ? const Icon(
-                                              Icons.add_circle_outline,
-                                              size: 16,
-                                            )
-                                          : null;
-
-                                      final Widget chip = replaceMode
-                                          ? InputChip(
-                                              label: Text(
-                                                name,
-                                                overflow: TextOverflow.ellipsis,
-                                              ),
-                                              avatar: avatar,
-                                              deleteIcon: const Icon(
-                                                Icons.close,
-                                                size: 18,
-                                              ),
-                                              onDeleted: () =>
-                                                  removeClientFromThisSet(cid),
-                                              visualDensity:
-                                                  VisualDensity.compact,
-                                              backgroundColor: chipBg,
-                                              shape: RoundedRectangleBorder(
-                                                borderRadius:
-                                                    BorderRadius.circular(999),
-                                                side: const BorderSide(
-                                                  color: Colors.black12,
-                                                ),
-                                              ),
-                                            )
-                                          : Chip(
-                                              label: Text(
-                                                name,
-                                                overflow: TextOverflow.ellipsis,
-                                              ),
-                                              avatar: avatar,
-                                              visualDensity:
-                                                  VisualDensity.compact,
-                                              backgroundColor: chipBg,
-                                            );
-
-                                      if (!hasExtras) return chip;
-
-                                      return Tooltip(
-                                        message: _extrasTooltipText(extras),
-                                        child: chip,
-                                      );
-                                    },
-                                  ),
-
-                                if (!replaceMode && remaining > 0)
-                                  Chip(
-                                    label: Text('+$remaining more'),
-                                    visualDensity: VisualDensity.compact,
-                                  ),
-                              ],
-                            ),
+                            // ✅ Clients vertical list + extras
+                            clientsColumn(),
                           ],
                         ),
                       ),
