@@ -6,6 +6,7 @@ import 'invite_code_page.dart';
 import 'client_home_page.dart';
 import 'staff_home_page.dart';
 import '../home_navigation.dart';
+import '../landing/landing_page.dart';
 
 class AuthGate extends StatelessWidget {
   const AuthGate({Key? key}) : super(key: key);
@@ -80,9 +81,8 @@ class AuthGate extends StatelessWidget {
         final session = sb.auth.currentSession;
 
         if (session == null) {
-          return const LoginPage();
+          return const LandingPage();
         }
-
         final userId = session.user.id;
 
         return FutureBuilder<_Landing>(

@@ -20,6 +20,7 @@ import 'diet_chart_page.dart';
 import 'calorie_counter_page.dart';
 import 'staff_admin_page.dart';
 import 'auth/client_home_page.dart';
+import 'lead_requests_page.dart';
 
 // ======================================================
 // STATEFUL NAVIGATION WIDGET
@@ -300,8 +301,8 @@ class _HomeNavigationState extends State<HomeNavigation> {
     // 5 — Diet Chart
     const DietChartPage(),
 
-    // 6 — Calorie Counter
-    const CalorieCounterPage(),
+    // 7 — Lead Requests / Notifications
+    const LeadRequestsPage(),
   ];
 
   // ======================================================
@@ -388,9 +389,9 @@ class _HomeNavigationState extends State<HomeNavigation> {
             label: 'Diet Chart',
           ),
           NavigationDestination(
-            icon: Icon(Icons.local_fire_department_outlined),
-            selectedIcon: Icon(Icons.local_fire_department),
-            label: 'Calories',
+            icon: Icon(Icons.notifications_outlined),
+            selectedIcon: Icon(Icons.notifications),
+            label: 'Leads',
           ),
         ],
       ),

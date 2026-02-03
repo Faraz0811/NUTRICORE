@@ -27,6 +27,8 @@ class _ClientProgressPageState extends State<ClientProgressPage> {
 
   // We'll store Off Days as a "note" with a predictable prefix (no SQL changes needed)
   static const String _offDaysPrefix = 'OFF_DAYS:';
+  // We'll store Workouts as a "note" with a predictable prefix (no SQL changes needed)
+  static const String _workoutPrefix = 'WORKOUT:';
 
   String _fmt(DateTime dt) {
     final d = dt.toLocal();
@@ -502,6 +504,157 @@ class _ClientProgressPageState extends State<ClientProgressPage> {
     });
   }
 
+  Future<void> _openWorkoutDialog() async {
+    DateTime entryAt = DateTime.now();
+
+    String workoutType = 'Resistance';
+    final durationCtrl = TextEditingController(); // minutes
+    final stepsCtrl = TextEditingController(); // steps
+    final notesCtrl = TextEditingController();
+
+    Future<void> pickDateTime(StateSetter setDlg) async {
+      final pickedDate = await showDatePicker(
+        context: context,
+        initialDate: entryAt,
+        firstDate: DateTime(2020),
+        lastDate: DateTime(2035),
+      );
+      if (pickedDate == null) return;
+
+      final pickedTime = await showTimePicker(
+        context: context,
+        initialTime: TimeOfDay.fromDateTime(entryAt),
+      );
+
+      final dt = DateTime(
+        pickedDate.year,
+        pickedDate.month,
+        pickedDate.day,
+        pickedTime?.hour ?? entryAt.hour,
+        pickedTime?.minute ?? entryAt.minute,
+      );
+
+      setDlg(() => entryAt = dt);
+    }
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: const Text('Log workout'),
+          content: SizedBox(
+            width: 560,
+            child: SingleChildScrollView(
+              child: Column(
+                children: [
+                  Row(
+                    children: [
+                      Expanded(child: Text('Entry time: ${_fmt(entryAt)}')),
+                      TextButton.icon(
+                        onPressed: () => pickDateTime(setDlg),
+                        icon: const Icon(Icons.date_range),
+                        label: const Text('Pick'),
+                      ),
+                    ],
+                  ),
+                  const Divider(height: 24),
+
+                  DropdownButtonFormField<String>(
+                    value: workoutType,
+                    decoration: const InputDecoration(
+                      labelText: 'Workout type',
+                    ),
+                    items: const [
+                      DropdownMenuItem(
+                        value: 'Resistance',
+                        child: Text('Resistance training'),
+                      ),
+                      DropdownMenuItem(value: 'Cardio', child: Text('Cardio')),
+                      DropdownMenuItem(value: 'HIIT', child: Text('HIIT')),
+                      DropdownMenuItem(
+                        value: 'Yoga',
+                        child: Text('Yoga / Mobility'),
+                      ),
+                      DropdownMenuItem(value: 'Walk', child: Text('Walk')),
+                      DropdownMenuItem(value: 'Other', child: Text('Other')),
+                    ],
+                    onChanged: (v) {
+                      if (v == null) return;
+                      setDlg(() => workoutType = v);
+                    },
+                  ),
+
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: durationCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: 'Duration (minutes) — optional',
+                    ),
+                  ),
+
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: stepsCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: 'Steps — optional',
+                    ),
+                  ),
+
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: notesCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Notes — optional',
+                    ),
+                    maxLines: 2,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Save'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final durationMin = int.tryParse(durationCtrl.text.trim());
+    final steps = int.tryParse(stepsCtrl.text.trim());
+    final notes = notesCtrl.text.trim();
+
+    durationCtrl.dispose();
+    stepsCtrl.dispose();
+    notesCtrl.dispose();
+
+    if (ok != true) return;
+
+    final parts = <String>[workoutType];
+    if (durationMin != null) parts.add('$durationMin min');
+    if (steps != null) parts.add('$steps steps');
+
+    final noteText = notes.isEmpty
+        ? '$_workoutPrefix ${parts.join(' • ')}'
+        : '$_workoutPrefix ${parts.join(' • ')}\nNotes: $notes';
+
+    // Store as NOTE so we don't need DB schema changes
+    await _insertEntry({
+      'client_id': widget.clientId,
+      'entry_at': entryAt.toIso8601String(),
+      'entry_type': _typeNote,
+      'notes': noteText,
+    });
+  }
+
   Future<void> _openAddMenuSheet() async {
     if (!mounted) return;
     await showModalBottomSheet(
@@ -528,6 +681,16 @@ class _ClientProgressPageState extends State<ClientProgressPage> {
                 _openCheatOrSkippedDialog();
               },
             ),
+            ListTile(
+              leading: const Icon(Icons.fitness_center_outlined),
+              title: const Text('Workout'),
+              subtitle: const Text('Type, duration, steps'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _openWorkoutDialog();
+              },
+            ),
+
             ListTile(
               leading: const Icon(Icons.event_busy_outlined),
               title: const Text('Off days'),
@@ -608,6 +771,7 @@ class _ClientProgressPageState extends State<ClientProgressPage> {
     final notes = (r['notes'] ?? '').toString().trim();
 
     final isOffDays = type == _typeNote && notes.startsWith(_offDaysPrefix);
+    final isWorkout = type == _typeNote && notes.startsWith(_workoutPrefix);
 
     String title;
     String subtitle = '';
@@ -632,14 +796,19 @@ class _ClientProgressPageState extends State<ClientProgressPage> {
     } else if (isOffDays) {
       title = 'Off days';
       subtitle = notes.substring(_offDaysPrefix.length).trim();
+    } else if (isWorkout) {
+      title = 'Workout';
+      subtitle = notes.substring(_workoutPrefix.length).trim();
     } else {
       title = 'Note';
       subtitle = notes;
     }
-
-    final accent = _accentForType(type, offDays: isOffDays);
-    final icon = _iconForType(type, offDays: isOffDays);
-
+    final accent = isWorkout
+        ? Colors.teal
+        : _accentForType(type, offDays: isOffDays);
+    final icon = isWorkout
+        ? Icons.fitness_center_outlined
+        : _iconForType(type, offDays: isOffDays);
     return Card(
       child: ListTile(
         leading: Container(
@@ -733,6 +902,16 @@ class _ClientProgressPageState extends State<ClientProgressPage> {
                         SizedBox(
                           width: cardW,
                           child: _QuickActionCard(
+                            icon: Icons.fitness_center_outlined,
+                            title: 'Workout',
+                            subtitle: 'Type, duration, steps',
+                            accent: Colors.teal,
+                            onTap: _openWorkoutDialog,
+                          ),
+                        ),
+                        SizedBox(
+                          width: cardW,
+                          child: _QuickActionCard(
                             icon: Icons.event_busy_outlined,
                             title: 'Off days',
                             subtitle: 'Select a date range',
@@ -742,7 +921,6 @@ class _ClientProgressPageState extends State<ClientProgressPage> {
                         ),
                       ],
                     ),
-
                     const SizedBox(height: 24),
 
                     const Text(

@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 
 import 'auth/auth_gate.dart';
 import 'app_session.dart';
+import 'widgets/landing/landing_theme.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -24,6 +25,15 @@ class MyApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return const MaterialApp(title: 'NutriCore1', home: AuthGate());
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      title: 'NutriCore',
+      theme: ThemeData(
+        useMaterial3: true,
+        colorSchemeSeed: LandingTheme.brand,
+        scaffoldBackgroundColor: LandingTheme.bg,
+      ),
+      home: const AuthGate(),
+    );
   }
 }

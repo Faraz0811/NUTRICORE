@@ -1,21 +1,19 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import '../widgets/landing/hero_section.dart';
 
-class LoginPage extends StatefulWidget {
-  const LoginPage({Key? key}) : super(key: key);
+class LoginDialog extends StatefulWidget {
+  const LoginDialog({super.key});
 
   @override
-  State<LoginPage> createState() => _LoginPageState();
+  State<LoginDialog> createState() => _LoginDialogState();
 }
 
-class _LoginPageState extends State<LoginPage> {
-  final _sb = Supabase.instance.client;
-
+class _LoginDialogState extends State<LoginDialog> {
   final _emailCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
 
   bool _loading = false;
+  String? _error;
 
   @override
   void dispose() {
@@ -24,63 +22,32 @@ class _LoginPageState extends State<LoginPage> {
     super.dispose();
   }
 
-  void _toast(String msg) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
-  }
-
-  bool _validate() {
-    final email = _emailCtrl.text.trim().toLowerCase();
-    final pass = _passCtrl.text;
-
-    if (email.isEmpty) {
-      _toast('Please enter an email');
-      return false;
-    }
-    if (!email.contains('@') || !email.contains('.')) {
-      _toast('Please enter a valid email');
-      return false;
-    }
-    if (pass.isEmpty) {
-      _toast('Please enter a password');
-      return false;
-    }
-    if (pass.length < 6) {
-      _toast('Password must be at least 6 characters');
-      return false;
-    }
-    return true;
-  }
-
-  Future<void> _signup() async {
-    if (!_validate()) return;
-
-    setState(() => _loading = true);
-    try {
-      await _sb.auth.signUp(
-        email: _emailCtrl.text.trim().toLowerCase(),
-        password: _passCtrl.text.trim(),
-      );
-      _toast('Signed up successfully. Now press Login.');
-    } catch (e) {
-      _toast('Signup failed: $e');
-    } finally {
-      if (mounted) setState(() => _loading = false);
-    }
-  }
-
   Future<void> _login() async {
-    if (!_validate()) return;
+    final email = _emailCtrl.text.trim();
+    final password = _passCtrl.text;
 
-    setState(() => _loading = true);
+    if (email.isEmpty || password.isEmpty) {
+      setState(() => _error = 'Please enter email and password.');
+      return;
+    }
+
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+
     try {
-      await _sb.auth.signInWithPassword(
-        email: _emailCtrl.text.trim().toLowerCase(),
-        password: _passCtrl.text.trim(),
+      await Supabase.instance.client.auth.signInWithPassword(
+        email: email,
+        password: password,
       );
-      _toast('Logged in!');
+
+      if (!mounted) return;
+      Navigator.of(context).pop(true); // close dialog on success
+    } on AuthException catch (e) {
+      setState(() => _error = e.message);
     } catch (e) {
-      _toast('Login failed: $e');
+      setState(() => _error = 'Login failed: $e');
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -88,109 +55,66 @@ class _LoginPageState extends State<LoginPage> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      body: SafeArea(
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final isMobile = constraints.maxWidth < 900;
+    final w = MediaQuery.of(context).size.width;
+    final dialogW = w < 520 ? w * 0.92 : 420.0;
 
-            // 📱 MOBILE — stacked
-            if (isMobile) {
-              return SingleChildScrollView(
-                child: Column(
-                  children: [
-                    const HeroSection(),
-                    const SizedBox(height: 32),
-                    Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: _loginCard(),
-                    ),
-                    const SizedBox(height: 48),
-                  ],
-                ),
-              );
-            }
-
-            // 🖥️ DESKTOP / WEB — side by side
-            return Row(
-              children: [
-                Expanded(flex: 3, child: const HeroSection()),
-                Expanded(
-                  flex: 2,
-                  child: Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(32),
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 420),
-                        child: _loginCard(),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            );
-          },
-        ),
-      ),
-    );
-  }
-
-  // 🔹 LOGIN CARD UI (same logic, clean layout)
-  Widget _loginCard() {
-    return Card(
-      elevation: 8,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-      child: Padding(
-        padding: const EdgeInsets.all(28),
+    return AlertDialog(
+      title: const Text('Log in'),
+      content: SizedBox(
+        width: dialogW,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Text(
-              'Welcome back',
-              style: TextStyle(fontSize: 22, fontWeight: FontWeight.w600),
-            ),
-            const SizedBox(height: 24),
-
-            TextField(
-              controller: _emailCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Email',
-                border: OutlineInputBorder(),
-              ),
-              keyboardType: TextInputType.emailAddress,
-            ),
-            const SizedBox(height: 16),
-
-            TextField(
-              controller: _passCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Password',
-                border: OutlineInputBorder(),
-              ),
-              obscureText: true,
-            ),
-            const SizedBox(height: 24),
-
-            if (_loading)
-              const CircularProgressIndicator()
-            else ...[
-              SizedBox(
+            if (_error != null) ...[
+              Container(
                 width: double.infinity,
-                height: 48,
-                child: ElevatedButton(
-                  onPressed: _login,
-                  child: const Text('Login'),
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: Colors.red.withOpacity(0.08),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: Colors.red.withOpacity(0.25)),
                 ),
+                child: Text(_error!, style: const TextStyle(color: Colors.red)),
               ),
               const SizedBox(height: 12),
-              TextButton(
-                onPressed: _signup,
-                child: const Text('Create an account'),
-              ),
             ],
+            TextField(
+              controller: _emailCtrl,
+              keyboardType: TextInputType.emailAddress,
+              decoration: const InputDecoration(
+                labelText: 'Email',
+                prefixIcon: Icon(Icons.email_outlined),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _passCtrl,
+              obscureText: true,
+              decoration: const InputDecoration(
+                labelText: 'Password',
+                prefixIcon: Icon(Icons.lock_outline),
+              ),
+              onSubmitted: (_) => _loading ? null : _login(),
+            ),
           ],
         ),
       ),
+      actions: [
+        TextButton(
+          onPressed: _loading ? null : () => Navigator.of(context).pop(false),
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton(
+          onPressed: _loading ? null : _login,
+          child: _loading
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Text('Log in'),
+        ),
+      ],
     );
   }
 }

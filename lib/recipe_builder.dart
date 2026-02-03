@@ -12,6 +12,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_typeahead/flutter_typeahead.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'recipe_matrix.dart';
+
 class RecipeBuilderPage extends StatefulWidget {
   final String? initialDishId;
   const RecipeBuilderPage({Key? key, this.initialDishId}) : super(key: key);
@@ -353,7 +355,20 @@ class _RecipeBuilderPageState extends State<RecipeBuilderPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Recipe Builder')),
+      appBar: AppBar(
+        title: const Text('Recipe Builder'),
+        actions: [
+          IconButton(
+            tooltip: 'Open Recipe Matrix',
+            icon: const Icon(Icons.grid_on),
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const RecipeMatrixPage()),
+              );
+            },
+          ),
+        ],
+      ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _error != null

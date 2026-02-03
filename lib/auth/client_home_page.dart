@@ -3,10 +3,14 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../add_dish_selection.dart';
 import '../add_ingredient.dart';
-import '../intake_wizard/client_form_wizard.dart';
+
+import 'client_personal_info_page.dart';
+import 'client_health_reports_page.dart';
 import 'client_diet_chart_page.dart';
 import 'client_progress_page.dart';
 
+// Optional (not used anymore)
+// import 'my_intake_form_page.dart';
 class ClientHomePage extends StatelessWidget {
   final String clientId;
   final String? clientName;
@@ -64,19 +68,37 @@ class ClientHomePage extends StatelessWidget {
         },
       ),
       _DashboardAction(
-        title: 'My Intake Form',
-        subtitle: 'Update preferences & health info',
-        icon: Icons.assignment_outlined,
-        accent: Colors.blue,
-        gradientTo: Colors.indigo,
+        title: 'My Personal Info',
+        subtitle: 'Update phone & address',
+        icon: Icons.person_outline,
+        accent: Colors.blueGrey,
+        gradientTo: Colors.lightBlueAccent,
         onTap: () {
           Navigator.push(
             context,
             MaterialPageRoute(
-              builder: (_) => ClientFormWizard(
+              builder: (_) => ClientPersonalInfoPage(
                 clientId: clientId,
                 clientName: clientName,
-                startAtReview: true,
+              ),
+            ),
+          );
+        },
+      ),
+
+      _DashboardAction(
+        title: 'My Health Reports',
+        subtitle: 'Conditions & blood work',
+        icon: Icons.monitor_heart_outlined,
+        accent: Colors.purple,
+        gradientTo: Colors.deepPurpleAccent,
+        onTap: () {
+          Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (_) => ClientHealthReportsPage(
+                clientId: clientId,
+                clientName: clientName,
               ),
             ),
           );
@@ -176,7 +198,8 @@ class ClientHomePage extends StatelessWidget {
                           _WelcomeHero(name: heroName),
                           const SizedBox(height: 22),
                           const Text(
-                            'QUICK ACTIONS',
+                            'DASHBOARD ACTIONS',
+
                             style: TextStyle(
                               fontSize: 12,
                               fontWeight: FontWeight.w700,

@@ -1,10 +1,20 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 class LandingLoginScreen extends StatelessWidget {
   const LandingLoginScreen({super.key});
 
+  static const String _brandLogo = 'assets/brand/nutricore_logo.png';
+  static const String _brandMark = 'assets/brand/nutricore_mark.png';
+
   @override
   Widget build(BuildContext context) {
+    // Debug hint (shows in console only in debug mode)
+    assert(() {
+      debugPrint('✅ LandingLoginScreen built (so you ARE on this screen).');
+      return true;
+    }());
+
     return Scaffold(
       backgroundColor: const Color(0xFFF9F8F4), // warm off-white
       body: SafeArea(
@@ -100,6 +110,8 @@ class _HeroLeft extends StatelessWidget {
 class _HeroRight extends StatelessWidget {
   const _HeroRight();
 
+  static const String _brandMark = 'assets/brand/nutricore_mark.png';
+
   @override
   Widget build(BuildContext context) {
     return Stack(
@@ -112,6 +124,22 @@ class _HeroRight extends StatelessWidget {
             color: Color(0xFFEAEAEA),
             shape: BoxShape.circle,
           ),
+        ),
+
+        // ✅ Brand mark (with visible fallback if missing)
+        Image.asset(
+          _brandMark,
+          width: 160,
+          height: 160,
+          fit: BoxFit.contain,
+          errorBuilder: (context, error, stackTrace) {
+            debugPrint('❌ Failed to load $_brandMark -> $error');
+            return const Text(
+              'Brand mark missing\n(check assets/brand path)',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: Colors.red),
+            );
+          },
         ),
 
         Positioned(
@@ -165,20 +193,30 @@ class _Badge extends StatelessWidget {
 class _LandingNavbar extends StatelessWidget {
   const _LandingNavbar();
 
+  static const String _brandLogo = 'assets/brand/nutricore_logo.png';
+
   @override
   Widget build(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 16),
       child: Row(
         children: [
-          const CircleAvatar(
-            backgroundColor: Color(0xFF4CAF79),
-            child: Text('N', style: TextStyle(color: Colors.white)),
-          ),
-          const SizedBox(width: 12),
-          const Text(
-            'NutriCore',
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+          // ✅ Brand logo (with visible fallback if missing)
+          Image.asset(
+            _brandLogo,
+            height: 38,
+            fit: BoxFit.contain,
+            errorBuilder: (context, error, stackTrace) {
+              debugPrint('❌ Failed to load $_brandLogo -> $error');
+              return const Text(
+                'NutriCore',
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w700,
+                  color: Colors.red,
+                ),
+              );
+            },
           ),
 
           const Spacer(),
