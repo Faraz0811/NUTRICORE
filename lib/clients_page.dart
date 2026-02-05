@@ -718,6 +718,15 @@ class _ClientsPageState extends State<ClientsPage> {
                           tooltip: 'Dish ratings profile',
                           onPressed: () => _openClientDishProfile(c),
                         ),
+                        // ✅ NEW: Payments button
+                        IconButton(
+                          icon: const Icon(
+                            Icons.attach_money,
+                            color: Colors.green,
+                          ),
+                          tooltip: 'Payments',
+                          onPressed: () => _openPaymentsDialog(c),
+                        ),
                         IconButton(
                           icon: Icon(
                             Icons.key,
@@ -1832,6 +1841,810 @@ class _ClientsPageState extends State<ClientsPage> {
       ), // <-- closes Padding
     ); // <-- closes showModalBottomSheet
   } // <-- END of _openAddClientSheet method
+  // ======================================================
+  // PAYMENTS (NEW)
+  // ======================================================
+
+  double _money(dynamic v) {
+    if (v == null) return 0;
+    if (v is num) return v.toDouble();
+    return double.tryParse(v.toString()) ?? 0;
+  }
+
+  String _fmtMoney(dynamic v) {
+    final x = _money(v);
+    // show integers cleanly, else 2 decimals
+    return (x == x.roundToDouble())
+        ? x.toStringAsFixed(0)
+        : x.toStringAsFixed(2);
+  }
+
+  String _dateOnly(DateTime d) {
+    final y = d.year.toString().padLeft(4, '0');
+    final m = d.month.toString().padLeft(2, '0');
+    final day = d.day.toString().padLeft(2, '0');
+    return '$y-$m-$day';
+  }
+
+  DateTime? _parseDate(dynamic v) {
+    if (v == null) return null;
+    final s = v.toString().trim();
+    if (s.isEmpty) return null;
+    return DateTime.tryParse(s);
+  }
+
+  Future<List<Map<String, dynamic>>> _fetchClientPayments(
+    String clientId,
+  ) async {
+    final rows = await _sb
+        .from('client_payments')
+        .select(
+          'id, client_id, status, amount, currency, due_date, received_date, note, created_at',
+        )
+        .eq('client_id', clientId)
+        .order('created_at', ascending: false);
+
+    return List<Map<String, dynamic>>.from(rows as List);
+  }
+
+  Future<void> _deletePayment(String paymentId) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete payment record?'),
+        content: const Text(
+          'This will permanently delete this payment record.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+
+    if (ok != true) return;
+
+    try {
+      await _sb.from('client_payments').delete().eq('id', paymentId);
+      _toast('Deleted');
+    } catch (e) {
+      _toast('Delete failed: $e');
+    }
+  }
+
+  Future<void> _openAddPaymentDialog({
+    required String clientId,
+    required String status, // 'pending' | 'received'
+  }) async {
+    DateTime pickedDate = DateTime.now();
+    final amountCtrl = TextEditingController();
+    final noteCtrl = TextEditingController();
+
+    final title = (status == 'pending')
+        ? 'Add pending payment'
+        : 'Add received payment';
+    final dateLabel = (status == 'pending') ? 'Due date' : 'Received date';
+
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setStateSB) => AlertDialog(
+          title: Text(title),
+          content: SizedBox(
+            width: 460,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                // Amount
+                TextField(
+                  controller: amountCtrl,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: const InputDecoration(
+                    labelText: 'Amount',
+                    border: OutlineInputBorder(),
+                    prefixText: 'Rs ',
+                  ),
+                ),
+                const SizedBox(height: 10),
+
+                // Date picker row
+                InkWell(
+                  onTap: () async {
+                    final dt = await showDatePicker(
+                      context: ctx,
+                      initialDate: pickedDate,
+                      firstDate: DateTime(2020),
+                      lastDate: DateTime(2100),
+                    );
+                    if (dt == null) return;
+                    setStateSB(() => pickedDate = dt);
+                  },
+                  child: InputDecorator(
+                    decoration: InputDecoration(
+                      labelText: dateLabel,
+                      border: const OutlineInputBorder(),
+                      suffixIcon: const Icon(Icons.calendar_today, size: 18),
+                    ),
+                    child: Text(_dateOnly(pickedDate)),
+                  ),
+                ),
+
+                const SizedBox(height: 10),
+
+                // Note
+                TextField(
+                  controller: noteCtrl,
+                  maxLines: 3,
+                  decoration: const InputDecoration(
+                    labelText: 'Note (optional)',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () async {
+                final amt =
+                    double.tryParse(
+                      amountCtrl.text.trim().replaceAll(',', '.'),
+                    ) ??
+                    0;
+                if (amt <= 0) {
+                  _toast('Enter a valid amount');
+                  return;
+                }
+
+                final payload = <String, dynamic>{
+                  'client_id': clientId,
+                  'status': status,
+                  'amount': amt,
+                  'note': noteCtrl.text.trim().isEmpty
+                      ? null
+                      : noteCtrl.text.trim(),
+                  'updated_at': DateTime.now().toIso8601String(),
+                };
+
+                if (status == 'pending') {
+                  payload['due_date'] = _dateOnly(pickedDate);
+                  payload['received_date'] = null;
+                } else {
+                  payload['received_date'] = _dateOnly(pickedDate);
+                  payload['due_date'] = null;
+                }
+
+                try {
+                  await _sb.from('client_payments').insert(payload);
+                  Navigator.pop(ctx, true);
+                } catch (e) {
+                  _toast('Failed to add payment: $e');
+                }
+              },
+              child: const Text('Save'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    amountCtrl.dispose();
+    noteCtrl.dispose();
+
+    if (result == true) {
+      _toast('Saved');
+    }
+  }
+
+  Future<void> _openMarkReceivedDialog(Map<String, dynamic> payment) async {
+    final paymentId = (payment['id'] ?? '').toString();
+    if (paymentId.isEmpty) return;
+
+    DateTime receivedDate = DateTime.now();
+    final amountCtrl = TextEditingController(
+      text: _fmtMoney(payment['amount']),
+    );
+    final noteCtrl = TextEditingController(
+      text: (payment['note'] ?? '').toString(),
+    );
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setStateSB) => AlertDialog(
+          title: const Text('Mark as received'),
+          content: SizedBox(
+            width: 460,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: amountCtrl,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: const InputDecoration(
+                    labelText: 'Received amount',
+                    border: OutlineInputBorder(),
+                    prefixText: 'Rs ',
+                  ),
+                ),
+                const SizedBox(height: 10),
+
+                InkWell(
+                  onTap: () async {
+                    final dt = await showDatePicker(
+                      context: ctx,
+                      initialDate: receivedDate,
+                      firstDate: DateTime(2020),
+                      lastDate: DateTime(2100),
+                    );
+                    if (dt == null) return;
+                    setStateSB(() => receivedDate = dt);
+                  },
+                  child: InputDecorator(
+                    decoration: const InputDecoration(
+                      labelText: 'Received date',
+                      border: OutlineInputBorder(),
+                      suffixIcon: Icon(Icons.calendar_today, size: 18),
+                    ),
+                    child: Text(_dateOnly(receivedDate)),
+                  ),
+                ),
+
+                const SizedBox(height: 10),
+
+                TextField(
+                  controller: noteCtrl,
+                  maxLines: 3,
+                  decoration: const InputDecoration(
+                    labelText: 'Note (optional)',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () async {
+                final amt =
+                    double.tryParse(
+                      amountCtrl.text.trim().replaceAll(',', '.'),
+                    ) ??
+                    0;
+                if (amt <= 0) {
+                  _toast('Enter a valid amount');
+                  return;
+                }
+
+                try {
+                  await _sb
+                      .from('client_payments')
+                      .update({
+                        'status': 'received',
+                        'amount': amt,
+                        'received_date': _dateOnly(receivedDate),
+                        'note': noteCtrl.text.trim().isEmpty
+                            ? null
+                            : noteCtrl.text.trim(),
+                        'updated_at': DateTime.now().toIso8601String(),
+                      })
+                      .eq('id', paymentId);
+
+                  Navigator.pop(ctx, true);
+                } catch (e) {
+                  _toast('Failed to mark received: $e');
+                }
+              },
+              child: const Text('Mark received'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    amountCtrl.dispose();
+    noteCtrl.dispose();
+
+    if (ok == true) {
+      _toast('Moved to received');
+    }
+  }
+
+  Future<void> _openEditPaymentDialog(Map<String, dynamic> payment) async {
+    final paymentId = (payment['id'] ?? '').toString();
+    final status = (payment['status'] ?? '').toString();
+    if (paymentId.isEmpty || (status != 'pending' && status != 'received'))
+      return;
+
+    DateTime dt =
+        _parseDate(
+          status == 'pending' ? payment['due_date'] : payment['received_date'],
+        ) ??
+        DateTime.now();
+
+    final amountCtrl = TextEditingController(
+      text: _fmtMoney(payment['amount']),
+    );
+    final noteCtrl = TextEditingController(
+      text: (payment['note'] ?? '').toString(),
+    );
+
+    final title = status == 'pending'
+        ? 'Edit pending payment'
+        : 'Edit received payment';
+    final dateLabel = status == 'pending' ? 'Due date' : 'Received date';
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setStateSB) => AlertDialog(
+          title: Text(title),
+          content: SizedBox(
+            width: 460,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: amountCtrl,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: const InputDecoration(
+                    labelText: 'Amount',
+                    border: OutlineInputBorder(),
+                    prefixText: 'Rs ',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                InkWell(
+                  onTap: () async {
+                    final picked = await showDatePicker(
+                      context: ctx,
+                      initialDate: dt,
+                      firstDate: DateTime(2020),
+                      lastDate: DateTime(2100),
+                    );
+                    if (picked == null) return;
+                    setStateSB(() => dt = picked);
+                  },
+                  child: InputDecorator(
+                    decoration: InputDecoration(
+                      labelText: dateLabel,
+                      border: const OutlineInputBorder(),
+                      suffixIcon: const Icon(Icons.calendar_today, size: 18),
+                    ),
+                    child: Text(_dateOnly(dt)),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: noteCtrl,
+                  maxLines: 3,
+                  decoration: const InputDecoration(
+                    labelText: 'Note (optional)',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () async {
+                final amt =
+                    double.tryParse(
+                      amountCtrl.text.trim().replaceAll(',', '.'),
+                    ) ??
+                    0;
+                if (amt <= 0) {
+                  _toast('Enter a valid amount');
+                  return;
+                }
+
+                final patch = <String, dynamic>{
+                  'amount': amt,
+                  'note': noteCtrl.text.trim().isEmpty
+                      ? null
+                      : noteCtrl.text.trim(),
+                  'updated_at': DateTime.now().toIso8601String(),
+                };
+
+                if (status == 'pending') {
+                  patch['due_date'] = _dateOnly(dt);
+                } else {
+                  patch['received_date'] = _dateOnly(dt);
+                }
+
+                try {
+                  await _sb
+                      .from('client_payments')
+                      .update(patch)
+                      .eq('id', paymentId);
+                  Navigator.pop(ctx, true);
+                } catch (e) {
+                  _toast('Update failed: $e');
+                }
+              },
+              child: const Text('Save'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    amountCtrl.dispose();
+    noteCtrl.dispose();
+
+    if (ok == true) _toast('Updated');
+  }
+
+  Future<void> _openPaymentsDialog(Map<String, dynamic> client) async {
+    final clientId = (client['id'] ?? '').toString();
+    final clientName = (client['full_name'] ?? 'Client').toString();
+
+    if (clientId.isEmpty) {
+      _toast('Client id missing');
+      return;
+    }
+
+    bool started = false;
+    bool loading = true;
+    List<Map<String, dynamic>> payments = [];
+
+    Future<void> reload(void Function(void Function()) setStateSB) async {
+      setStateSB(() => loading = true);
+      try {
+        payments = await _fetchClientPayments(clientId);
+      } catch (e) {
+        _toast('Failed to load payments: $e');
+        payments = [];
+      } finally {
+        setStateSB(() => loading = false);
+      }
+    }
+
+    await showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setStateSB) {
+          if (!started) {
+            started = true;
+            reload(setStateSB);
+          }
+
+          final pending =
+              payments
+                  .where((p) => (p['status'] ?? '').toString() == 'pending')
+                  .toList()
+                ..sort((a, b) {
+                  final ad = (a['due_date'] ?? '9999-12-31').toString();
+                  final bd = (b['due_date'] ?? '9999-12-31').toString();
+                  return ad.compareTo(bd); // oldest due first
+                });
+
+          final received =
+              payments
+                  .where((p) => (p['status'] ?? '').toString() == 'received')
+                  .toList()
+                ..sort((a, b) {
+                  final ad = (a['received_date'] ?? '0000-01-01').toString();
+                  final bd = (b['received_date'] ?? '0000-01-01').toString();
+                  return bd.compareTo(ad); // newest first
+                });
+
+          final pendingTotal = pending.fold<double>(
+            0,
+            (sum, p) => sum + _money(p['amount']),
+          );
+          final receivedTotal = received.fold<double>(
+            0,
+            (sum, p) => sum + _money(p['amount']),
+          );
+
+          return AlertDialog(
+            title: Text('Payments — $clientName'),
+            content: SizedBox(
+              width: 720,
+              height: 560,
+              child: loading
+                  ? const Center(child: CircularProgressIndicator())
+                  : Column(
+                      children: [
+                        // Top buttons
+                        Row(
+                          children: [
+                            Expanded(
+                              child: ElevatedButton.icon(
+                                icon: const Icon(Icons.schedule),
+                                label: const Text('Add pending'),
+                                onPressed: () async {
+                                  await _openAddPaymentDialog(
+                                    clientId: clientId,
+                                    status: 'pending',
+                                  );
+                                  await reload(setStateSB);
+                                },
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: ElevatedButton.icon(
+                                icon: const Icon(Icons.check_circle_outline),
+                                label: const Text('Add received'),
+                                onPressed: () async {
+                                  await _openAddPaymentDialog(
+                                    clientId: clientId,
+                                    status: 'received',
+                                  );
+                                  await reload(setStateSB);
+                                },
+                              ),
+                            ),
+                          ],
+                        ),
+
+                        const SizedBox(height: 10),
+
+                        // Summary
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Container(
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  border: Border.all(
+                                    color: Colors.orange.withOpacity(0.4),
+                                  ),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Text(
+                                  'Pending: Rs ${_fmtMoney(pendingTotal)} (${pending.length})',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Container(
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  border: Border.all(
+                                    color: Colors.green.withOpacity(0.4),
+                                  ),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Text(
+                                  'Received: Rs ${_fmtMoney(receivedTotal)} (${received.length})',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+
+                        const SizedBox(height: 12),
+                        const Divider(),
+                        const SizedBox(height: 6),
+
+                        // Lists
+                        Expanded(
+                          child: SingleChildScrollView(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text(
+                                  'Pending',
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                                const SizedBox(height: 6),
+
+                                if (pending.isEmpty)
+                                  const Text(
+                                    'No pending payments.',
+                                    style: TextStyle(color: Colors.black54),
+                                  )
+                                else
+                                  ...pending.map((p) {
+                                    final id = (p['id'] ?? '').toString();
+                                    final due = (p['due_date'] ?? '')
+                                        .toString();
+                                    final note = (p['note'] ?? '')
+                                        .toString()
+                                        .trim();
+                                    final amt = _fmtMoney(p['amount']);
+
+                                    bool overdue = false;
+                                    final d = _parseDate(due);
+                                    if (d != null) {
+                                      final today = DateTime.now();
+                                      final t0 = DateTime(
+                                        today.year,
+                                        today.month,
+                                        today.day,
+                                      );
+                                      final d0 = DateTime(
+                                        d.year,
+                                        d.month,
+                                        d.day,
+                                      );
+                                      overdue = d0.isBefore(t0);
+                                    }
+
+                                    return Card(
+                                      child: ListTile(
+                                        leading: Icon(
+                                          Icons.schedule,
+                                          color: overdue
+                                              ? Colors.redAccent
+                                              : Colors.orange,
+                                        ),
+                                        title: Text('Rs $amt'),
+                                        subtitle: Text(
+                                          'Due: $due${note.isEmpty ? '' : '\n$note'}',
+                                        ),
+                                        isThreeLine: note.isNotEmpty,
+                                        trailing: Wrap(
+                                          spacing: 4,
+                                          children: [
+                                            IconButton(
+                                              tooltip: 'Edit',
+                                              icon: const Icon(
+                                                Icons.edit,
+                                                color: Colors.blue,
+                                              ),
+                                              onPressed: () async {
+                                                await _openEditPaymentDialog(p);
+                                                await reload(setStateSB);
+                                              },
+                                            ),
+                                            IconButton(
+                                              tooltip: 'Mark received',
+                                              icon: const Icon(
+                                                Icons.check_circle,
+                                                color: Colors.green,
+                                              ),
+                                              onPressed: () async {
+                                                await _openMarkReceivedDialog(
+                                                  p,
+                                                );
+                                                await reload(setStateSB);
+                                              },
+                                            ),
+                                            IconButton(
+                                              tooltip: 'Delete',
+                                              icon: const Icon(
+                                                Icons.delete,
+                                                color: Colors.redAccent,
+                                              ),
+                                              onPressed: () async {
+                                                await _deletePayment(id);
+                                                await reload(setStateSB);
+                                              },
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    );
+                                  }),
+
+                                const SizedBox(height: 14),
+                                const Divider(),
+                                const SizedBox(height: 6),
+
+                                const Text(
+                                  'Received',
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                                const SizedBox(height: 6),
+
+                                if (received.isEmpty)
+                                  const Text(
+                                    'No received payments yet.',
+                                    style: TextStyle(color: Colors.black54),
+                                  )
+                                else
+                                  ...received.map((p) {
+                                    final id = (p['id'] ?? '').toString();
+                                    final rec = (p['received_date'] ?? '')
+                                        .toString();
+                                    final note = (p['note'] ?? '')
+                                        .toString()
+                                        .trim();
+                                    final amt = _fmtMoney(p['amount']);
+
+                                    return Card(
+                                      child: ListTile(
+                                        leading: const Icon(
+                                          Icons.check_circle,
+                                          color: Colors.green,
+                                        ),
+                                        title: Text('Rs $amt'),
+                                        subtitle: Text(
+                                          'Received: $rec${note.isEmpty ? '' : '\n$note'}',
+                                        ),
+                                        isThreeLine: note.isNotEmpty,
+                                        trailing: Wrap(
+                                          spacing: 4,
+                                          children: [
+                                            IconButton(
+                                              tooltip: 'Edit',
+                                              icon: const Icon(
+                                                Icons.edit,
+                                                color: Colors.blue,
+                                              ),
+                                              onPressed: () async {
+                                                await _openEditPaymentDialog(p);
+                                                await reload(setStateSB);
+                                              },
+                                            ),
+                                            IconButton(
+                                              tooltip: 'Delete',
+                                              icon: const Icon(
+                                                Icons.delete,
+                                                color: Colors.redAccent,
+                                              ),
+                                              onPressed: () async {
+                                                await _deletePayment(id);
+                                                await reload(setStateSB);
+                                              },
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    );
+                                  }),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Close'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
   // ======================================================
   // TOAST HELPER
   // ======================================================
