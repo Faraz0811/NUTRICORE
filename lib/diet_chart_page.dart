@@ -81,6 +81,9 @@ class _DietChartPageState extends State<DietChartPage> {
   String _search = '';
   String? _selectedRiderId;
   String? _selectedGroupId; // ⭐ NEW
+  // ⭐ NEW: Dish filter (today's plan)
+  // If set: show only clients who have this dish anywhere in today's plan.
+  String? _filterDishId;
 
   bool _showInactiveClients = false;
   bool _alertFilterOnly = false; // ⭐ NEW: show only clients that have alerts
@@ -1972,6 +1975,20 @@ class _DietChartPageState extends State<DietChartPage> {
     );
   }
 
+  /// ✅ NEW: True if this client's plan (for the selected date) contains [dishId]
+  /// in ANY meal.
+  bool _clientHasDishToday(String clientId, String dishId) {
+    if (clientId.isEmpty || dishId.isEmpty) return false;
+
+    final meals = _clientMeals[clientId];
+    if (meals == null) return false;
+
+    for (final mealEdit in meals.values) {
+      if (mealEdit.dishes.any((d) => d.dishId == dishId)) return true;
+    }
+    return false;
+  }
+
   double _num(dynamic v) {
     if (v == null) return 0;
     if (v is num) return v.toDouble();
@@ -2107,6 +2124,15 @@ class _DietChartPageState extends State<DietChartPage> {
 
       return true;
     }).toList();
+
+    // ✅ NEW: APPLY DISH FILTER (today's plan)
+    final did = (_filterDishId ?? '').trim();
+    if (did.isNotEmpty) {
+      list = list.where((c) {
+        final cid = (c['id'] ?? '').toString();
+        return _clientHasDishToday(cid, did);
+      }).toList();
+    }
 
     // APPLY MEAL HISTORY FILTER
     final bool historyConfigured =
@@ -3846,13 +3872,15 @@ class _DietChartPageState extends State<DietChartPage> {
 
                 const SizedBox(height: 10),
 
-                // Rider + Group filters
-                Row(
+                // Filters: Rider / Dish / Group (responsive)
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 12,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    const Icon(Icons.directions_bike, size: 18),
-                    const SizedBox(width: 8),
-
-                    Expanded(
+                    // Rider filter
+                    SizedBox(
+                      width: 260,
                       child: DropdownButtonFormField<String?>(
                         isDense: true,
                         decoration: const InputDecoration(
@@ -3877,8 +3905,49 @@ class _DietChartPageState extends State<DietChartPage> {
                       ),
                     ),
 
-                    const SizedBox(width: 8),
+                    // Dish filter
+                    SizedBox(
+                      width: 260,
+                      child: InkWell(
+                        onTap: () async {
+                          final picked = await _pickDishDialog();
+                          if (picked == null) return;
 
+                          final id = picked['id']?.toString() ?? '';
+                          if (id.isEmpty) return;
+
+                          setState(() => _filterDishId = id);
+                        },
+                        child: InputDecorator(
+                          decoration: InputDecoration(
+                            labelText: 'Filter by dish',
+                            border: const OutlineInputBorder(),
+                            isDense: true,
+                            suffixIcon: ((_filterDishId ?? '').isEmpty)
+                                ? const Icon(Icons.search, size: 18)
+                                : IconButton(
+                                    tooltip: 'Clear dish filter',
+                                    icon: const Icon(Icons.close, size: 18),
+                                    onPressed: () {
+                                      setState(() => _filterDishId = null);
+                                    },
+                                  ),
+                          ),
+                          child: Text(
+                            ((_filterDishId ?? '').isEmpty)
+                                ? 'All dishes'
+                                : (_dishNameById[_filterDishId!] ??
+                                      (_dishById(
+                                            _filterDishId!,
+                                          )?['name']?.toString() ??
+                                          'Selected dish')),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ),
+                    ),
+
+                    // Group filter
                     SizedBox(
                       width: 180,
                       child: DropdownButtonFormField<String?>(
@@ -3909,7 +3978,6 @@ class _DietChartPageState extends State<DietChartPage> {
                     ),
                   ],
                 ),
-
                 const SizedBox(height: 10),
 
                 // Selection buttons (Wrap avoids overflow)
@@ -3960,6 +4028,9 @@ class _DietChartPageState extends State<DietChartPage> {
                           _historyShowNonReceivers = false;
                           _historyMatchAllDishes = true;
                           _selectionFilter = _SelectionFilter.all;
+
+                          // ✅ NEW: clear dish filter too
+                          _filterDishId = null;
                         });
                       },
                     ),
@@ -5779,6 +5850,7 @@ class _DietChartPageState extends State<DietChartPage> {
   /// Signature for grouping:
   /// - per meal: dishId + servings + preset
   /// - order-insensitive within the same meal (so same combo groups even if order differs)
+  ///
   String _mealSetKeyFromMeals(Map<int, _MealEdit> meals) {
     final parts = <String>[];
 
@@ -8001,7 +8073,9 @@ class _DietChartPageState extends State<DietChartPage> {
             Expanded(
               flex: 2,
               child: DropdownButtonFormField<String>(
-                value: _presets.contains(dish.preset) ? dish.preset : null,
+                value: _presets.contains(dish.preset)
+                    ? dish.preset
+                    : (_presets.isNotEmpty ? _presets.first : 'Normal'),
                 isDense: true,
                 decoration: const InputDecoration(
                   labelText: 'Preset / note',
