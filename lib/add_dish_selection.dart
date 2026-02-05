@@ -41,9 +41,17 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
 
   // ------------------ Data ------------------
   // ------------------ Data ------------------
+  // ------------------ Data ------------------
   List<Map<String, dynamic>> _dishes = [];
   bool _loading = true;
   String? _error;
+
+  // ------------------ Packaging boxes (NEW) ------------------
+  List<Map<String, dynamic>> _packagingBoxes = [];
+  final Map<String, String> _packagingBoxNameById = {};
+  final Map<String, String?> _dishPackagingBoxId =
+      {}; // dishId -> packagingBoxId (nullable)
+
   // ------------------ Multi-select ------------------
   bool _selectMode = false;
   final Set<String> _selected = <String>{};
@@ -161,7 +169,9 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
       _loadClientDishNotes(_selectedClientId!);
     }
 
+    _loadPackagingBoxes(); // ✅ NEW
     _loadDishes();
+
     // ✅ Only load clients list if NOT locked (prevents privacy leak)
     if (!(widget.clientLock && widget.lockedClientId != null)) {
       _loadClients();
@@ -270,6 +280,8 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
 
       // reset selection state
       // ✅ Preserve selection (only if user was in multi-select mode)
+      // ✅ NEW: load packaging box assignments (from base table)
+      await _loadDishPackagingAssignments();
       if (preserveSelection) {
         // Keep only selected dish IDs that still exist after reload
         final existingIds = _dishes
@@ -294,6 +306,339 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
       if (!mounted) return;
       setState(() => _loading = false);
     }
+  } // ======================================================
+  // PACKAGING BOXES (NEW)
+  // ======================================================
+
+  Future<void> _loadPackagingBoxes() async {
+    try {
+      final rows = await _sb
+          .from('packaging_boxes')
+          .select('id, name, notes')
+          .order('name');
+
+      _packagingBoxes = List<Map<String, dynamic>>.from(rows as List);
+
+      _packagingBoxNameById
+        ..clear()
+        ..addEntries(
+          _packagingBoxes
+              .map((b) {
+                final id = (b['id'] ?? '').toString();
+                final name = (b['name'] ?? '').toString();
+                return MapEntry(id, name);
+              })
+              .where((e) => e.key.isNotEmpty),
+        );
+
+      if (mounted) setState(() {});
+    } catch (e) {
+      debugPrint('Failed to load packaging boxes: $e');
+      // (Optional) _toast('Failed to load packaging boxes: $e');
+    }
+  }
+
+  Future<void> _loadDishPackagingAssignments() async {
+    try {
+      final ids = _dishes
+          .map((d) => (d['id'] ?? '').toString())
+          .where((id) => id.isNotEmpty)
+          .toList();
+
+      _dishPackagingBoxId.clear();
+      if (ids.isEmpty) return;
+
+      const chunkSize = 500;
+      for (int i = 0; i < ids.length; i += chunkSize) {
+        final end = (i + chunkSize < ids.length) ? (i + chunkSize) : ids.length;
+        final chunk = ids.sublist(i, end);
+
+        final rows = await _sb
+            .from('dishes')
+            .select('id, packaging_box_id')
+            .in_('id', chunk);
+
+        for (final r in List<Map<String, dynamic>>.from(rows as List)) {
+          final dishId = (r['id'] ?? '').toString();
+          final boxId = r['packaging_box_id']?.toString();
+          if (dishId.isEmpty) continue;
+
+          _dishPackagingBoxId[dishId] = (boxId == null || boxId.isEmpty)
+              ? null
+              : boxId;
+        }
+      }
+
+      if (mounted) setState(() {});
+    } catch (e) {
+      debugPrint('Failed to load dish packaging assignments: $e');
+    }
+  }
+
+  String _packagingLabelForDish(String dishId) {
+    final boxId = _dishPackagingBoxId[dishId];
+    if (boxId == null || boxId.isEmpty) return 'Packaging: none';
+
+    final name = _packagingBoxNameById[boxId];
+    if (name != null && name.trim().isNotEmpty) return 'Box: $name';
+
+    return 'Box selected';
+  }
+
+  Future<Map<String, dynamic>?> _createPackagingBoxDialog({
+    String? initialName,
+  }) async {
+    final nameCtrl = TextEditingController(text: initialName ?? '');
+    final notesCtrl = TextEditingController();
+
+    final created = await showDialog<Map<String, dynamic>?>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Add packaging box'),
+        content: SizedBox(
+          width: 420,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: nameCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Box name',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: notesCtrl,
+                maxLines: 3,
+                decoration: const InputDecoration(
+                  labelText: 'Notes (optional)',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, null),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () async {
+              final name = nameCtrl.text.trim();
+              final notes = notesCtrl.text.trim();
+
+              if (name.isEmpty) {
+                _toast('Enter a box name');
+                return;
+              }
+
+              try {
+                final inserted = await _sb
+                    .from('packaging_boxes')
+                    .insert({
+                      'name': name,
+                      'notes': notes.isEmpty ? null : notes,
+                    })
+                    .select('id, name, notes')
+                    .single();
+
+                Navigator.pop(ctx, Map<String, dynamic>.from(inserted));
+              } catch (e) {
+                _toast('Failed to create box: $e');
+              }
+            },
+            child: const Text('Create'),
+          ),
+        ],
+      ),
+    );
+
+    nameCtrl.dispose();
+    notesCtrl.dispose();
+
+    return created;
+  }
+
+  Future<Map<String, dynamic>?> _pickPackagingBoxDialog() async {
+    if (_packagingBoxes.isEmpty) {
+      await _loadPackagingBoxes();
+    }
+
+    final searchCtrl = TextEditingController();
+    List<Map<String, dynamic>> filtered = List<Map<String, dynamic>>.from(
+      _packagingBoxes,
+    );
+
+    void applyFilter() {
+      final q = searchCtrl.text.trim().toLowerCase();
+      filtered = _packagingBoxes.where((b) {
+        final name = (b['name'] ?? '').toString().toLowerCase();
+        return q.isEmpty || name.contains(q);
+      }).toList();
+    }
+
+    final picked = await showDialog<Map<String, dynamic>?>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setStateSB) => AlertDialog(
+          title: const Text('Select packaging box'),
+          content: SizedBox(
+            width: 520,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: searchCtrl,
+                  decoration: const InputDecoration(
+                    prefixIcon: Icon(Icons.search),
+                    hintText: 'Search boxes…',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  onChanged: (_) => setStateSB(() => applyFilter()),
+                ),
+                const SizedBox(height: 10),
+                SizedBox(
+                  height: 360,
+                  child: ListView(
+                    children: [
+                      ListTile(
+                        leading: const Icon(Icons.clear),
+                        title: const Text('No packaging (clear)'),
+                        onTap: () =>
+                            Navigator.pop(ctx, <String, dynamic>{'id': null}),
+                      ),
+                      const Divider(),
+                      for (final b in filtered)
+                        ListTile(
+                          leading: const Icon(Icons.inventory_2_outlined),
+                          title: Text((b['name'] ?? '').toString()),
+                          subtitle:
+                              ((b['notes'] ?? '').toString().trim().isEmpty)
+                              ? null
+                              : Text(
+                                  (b['notes'] ?? '').toString(),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                          onTap: () => Navigator.pop(ctx, b),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton.icon(
+              icon: const Icon(Icons.add),
+              label: const Text('Add new'),
+              onPressed: () async {
+                final created = await _createPackagingBoxDialog(
+                  initialName: searchCtrl.text.trim(),
+                );
+                if (created == null) return;
+
+                await _loadPackagingBoxes();
+                Navigator.pop(ctx, created);
+              },
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, null),
+              child: const Text('Cancel'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    searchCtrl.dispose();
+    return picked;
+  }
+
+  Future<void> _setPackagingForDish(
+    String dishId,
+    String? packagingBoxId,
+  ) async {
+    try {
+      await _sb
+          .from('dishes')
+          .update({'packaging_box_id': packagingBoxId})
+          .eq('id', dishId);
+
+      setState(() {
+        _dishPackagingBoxId[dishId] = packagingBoxId;
+      });
+
+      _toast('Saved — ${_packagingLabelForDish(dishId)}');
+    } catch (e) {
+      _toast('Failed to save packaging: $e');
+    }
+  }
+
+  Future<void> _assignPackagingBoxToSelected() async {
+    if (_selected.isEmpty) return;
+
+    final picked = await _pickPackagingBoxDialog();
+    if (picked == null) return;
+
+    final pickedId = picked['id']?.toString();
+    final boxId = (pickedId == null || pickedId.trim().isEmpty)
+        ? null
+        : pickedId.trim();
+
+    try {
+      await _sb
+          .from('dishes')
+          .update({'packaging_box_id': boxId})
+          .in_('id', _selected.toList());
+
+      setState(() {
+        for (final dishId in _selected) {
+          _dishPackagingBoxId[dishId] = boxId;
+        }
+      });
+
+      _toast(
+        boxId == null
+            ? 'Cleared packaging box for ${_selected.length} dishes'
+            : 'Assigned box to ${_selected.length} dishes',
+      );
+    } catch (e) {
+      _toast('Bulk update failed: $e');
+    }
+  }
+
+  Widget _buildPackagingChip(String dishId) {
+    final boxId = _dishPackagingBoxId[dishId];
+    final label = _packagingLabelForDish(dishId);
+
+    return InputChip(
+      avatar: const Icon(Icons.inventory_2_outlined, size: 18),
+      label: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+      visualDensity: VisualDensity.compact,
+      onPressed: widget.clientLock
+          ? null
+          : () async {
+              final picked = await _pickPackagingBoxDialog();
+              if (picked == null) return;
+
+              final pickedId = picked['id']?.toString();
+              final newId = (pickedId == null || pickedId.trim().isEmpty)
+                  ? null
+                  : pickedId.trim();
+
+              await _setPackagingForDish(dishId, newId);
+            },
+      onDeleted: (widget.clientLock || boxId == null || boxId.isEmpty)
+          ? null
+          : () async {
+              await _setPackagingForDish(dishId, null);
+            },
+      deleteIcon: const Icon(Icons.close, size: 18),
+    );
   }
 
   // ======================================================
@@ -2386,8 +2731,16 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
                       ),
                     ),
 
-                    const SizedBox(height: 8),
+                    const SizedBox(height: 6),
 
+                    // ✅ NEW: Packaging box chip
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [_buildPackagingChip(id)],
+                    ),
+
+                    const SizedBox(height: 8),
                     // kcal + macros
                     Row(
                       children: [
@@ -3122,6 +3475,11 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
                 onPressed: _removeIngredientFromSelected, // 👈 NEW
                 icon: const Icon(Icons.remove_circle_outline),
                 label: const Text('Remove ingredient'),
+              ),
+              TextButton.icon(
+                onPressed: _assignPackagingBoxToSelected,
+                icon: const Icon(Icons.inventory_2_outlined),
+                label: const Text('Box'),
               ),
             ],
           ),
