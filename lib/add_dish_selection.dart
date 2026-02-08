@@ -1050,10 +1050,12 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
       await _sb.from('dishes_recipe').delete().eq('dish_id', dishId);
       await _sb.from('dish_chefs').delete().eq('dish_id', dishId);
       await _sb.from('meal_ratings').delete().eq('dish_id', dishId);
+      await _sb.from('dish_notes').delete().eq('dish_id', dishId);
+
+      await _sb.from('recipe_steps').delete().eq('dish_id', dishId);
 
       // Finally delete the dish itself
       await _sb.from('dishes_new').delete().eq('id', dishId);
-
       _toast('Deleted "$dishName"');
       await _loadDishes();
     } catch (e) {

@@ -11,6 +11,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_typeahead/flutter_typeahead.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'recipe_steps_page.dart';
 
 import 'recipe_matrix.dart';
 
@@ -417,7 +418,6 @@ class _RecipeBuilderPageState extends State<RecipeBuilderPage> {
                               vertical: 6,
                             ),
                           ),
-                          // just call the helper
                           onSubmitted: (_) {
                             _applyServingsChange();
                           },
@@ -429,6 +429,44 @@ class _RecipeBuilderPageState extends State<RecipeBuilderPage> {
                         child: const Text('Apply'),
                       ),
                     ],
+                  ),
+
+                  const SizedBox(height: 12),
+
+                  // ✅ NEW: Process / Steps button
+                  Card(
+                    child: ListTile(
+                      leading: const Icon(Icons.list_alt),
+                      title: const Text('Process / Steps'),
+                      subtitle: const Text(
+                        'Add cooking instructions for this dish.',
+                      ),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () async {
+                        final dishId =
+                            _dishId; // (safe even though this page already ensures it's not null)
+                        if (dishId == null) return;
+
+                        await Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => RecipeStepsPage(
+                              dishId: dishId,
+                              dishName: _dishName,
+                            ),
+                          ),
+                        );
+
+                        // Nothing to reload here unless you later show step previews/counts.
+                        // setState(() {}); // optional
+                      },
+                    ),
+                  ),
+
+                  const SizedBox(height: 12),
+
+                  const Text(
+                    'Current Ingredients',
+                    style: TextStyle(fontWeight: FontWeight.bold),
                   ),
                   const SizedBox(height: 12),
                   const Text(

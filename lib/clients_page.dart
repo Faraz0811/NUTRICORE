@@ -406,6 +406,11 @@ class _ClientsPageState extends State<ClientsPage> {
               }),
             ),
           IconButton(
+            tooltip: 'Payments (date range)',
+            icon: const Icon(Icons.receipt_long, color: Colors.green),
+            onPressed: _openPaymentsOverviewDialog,
+          ),
+          IconButton(
             icon: const Icon(Icons.refresh),
             onPressed: () async {
               await _loadAllData();
@@ -2628,6 +2633,405 @@ class _ClientsPageState extends State<ClientsPage> {
                                   }),
                               ],
                             ),
+                          ),
+                        ),
+                      ],
+                    ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Close'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+  // ======================================================
+  // PAYMENTS — GLOBAL DATE RANGE FILTER (NEW)
+  // ======================================================
+
+  Future<List<Map<String, dynamic>>> _fetchPaymentsInRange({
+    required DateTime start,
+    required DateTime end,
+    required String status, // 'pending' | 'received'
+  }) async {
+    final startStr = _dateOnly(start);
+    final endStr = _dateOnly(end);
+
+    final dateCol = (status == 'pending') ? 'due_date' : 'received_date';
+
+    final rows = await _sb
+        .from('client_payments')
+        .select(
+          'id, client_id, status, amount, currency, due_date, received_date, note, created_at',
+        )
+        .eq('status', status)
+        .gte(dateCol, startStr)
+        .lte(dateCol, endStr)
+        .order(dateCol, ascending: true);
+
+    return List<Map<String, dynamic>>.from(rows as List);
+  }
+
+  Future<void> _openPaymentsOverviewDialog() async {
+    // Default range = current month
+    final now = DateTime.now();
+    DateTime start = DateTime(now.year, now.month, 1);
+    DateTime end = DateTime(now.year, now.month + 1, 0);
+
+    // 'pending' | 'received' | 'both'
+    String mode = 'pending';
+
+    bool loading = true;
+    bool started = false;
+
+    List<Map<String, dynamic>> pending = [];
+    List<Map<String, dynamic>> received = [];
+
+    Map<String, String> buildClientNameById() {
+      final map = <String, String>{};
+      for (final c in _clients) {
+        final id = (c['id'] ?? '').toString();
+        final name = (c['full_name'] ?? '').toString();
+        if (id.isNotEmpty) map[id] = name.isEmpty ? id : name;
+      }
+      return map;
+    }
+
+    bool isOverdue(String dueStr) {
+      final d = DateTime.tryParse(dueStr);
+      if (d == null) return false;
+      final t = DateTime.now();
+      final today = DateTime(t.year, t.month, t.day);
+      final due = DateTime(d.year, d.month, d.day);
+      return due.isBefore(today);
+    }
+
+    Future<void> reload(void Function(void Function()) setStateSB) async {
+      setStateSB(() => loading = true);
+
+      try {
+        if (mode == 'pending' || mode == 'both') {
+          pending = await _fetchPaymentsInRange(
+            start: start,
+            end: end,
+            status: 'pending',
+          );
+        } else {
+          pending = [];
+        }
+
+        if (mode == 'received' || mode == 'both') {
+          received = await _fetchPaymentsInRange(
+            start: start,
+            end: end,
+            status: 'received',
+          );
+        } else {
+          received = [];
+        }
+
+        // Attach client_name using already-loaded clients list
+        final nameById = buildClientNameById();
+        for (final p in pending) {
+          final cid = (p['client_id'] ?? '').toString();
+          p['client_name'] = nameById[cid] ?? cid;
+        }
+        for (final p in received) {
+          final cid = (p['client_id'] ?? '').toString();
+          p['client_name'] = nameById[cid] ?? cid;
+        }
+      } catch (e) {
+        _toast('Failed to load payments: $e');
+        pending = [];
+        received = [];
+      } finally {
+        setStateSB(() => loading = false);
+      }
+    }
+
+    await showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setStateSB) {
+          if (!started) {
+            started = true;
+            reload(setStateSB);
+          }
+
+          final pendingTotal = pending.fold<double>(
+            0,
+            (sum, p) => sum + _money(p['amount']),
+          );
+          final receivedTotal = received.fold<double>(
+            0,
+            (sum, p) => sum + _money(p['amount']),
+          );
+
+          Future<void> pickStart() async {
+            final picked = await showDatePicker(
+              context: ctx,
+              initialDate: start,
+              firstDate: DateTime(2020),
+              lastDate: DateTime(2100),
+            );
+            if (picked == null) return;
+
+            setStateSB(() {
+              start = picked;
+              if (start.isAfter(end)) end = start;
+            });
+
+            await reload(setStateSB);
+          }
+
+          Future<void> pickEnd() async {
+            final picked = await showDatePicker(
+              context: ctx,
+              initialDate: end,
+              firstDate: DateTime(2020),
+              lastDate: DateTime(2100),
+            );
+            if (picked == null) return;
+
+            setStateSB(() {
+              end = picked;
+              if (end.isBefore(start)) start = end;
+            });
+
+            await reload(setStateSB);
+          }
+
+          Widget dateBox(String label, String value, VoidCallback onTap) {
+            return SizedBox(
+              width: 220,
+              child: InkWell(
+                onTap: onTap,
+                child: InputDecorator(
+                  decoration: InputDecoration(
+                    labelText: label,
+                    border: const OutlineInputBorder(),
+                    isDense: true,
+                    suffixIcon: const Icon(Icons.calendar_today, size: 18),
+                  ),
+                  child: Text(value),
+                ),
+              ),
+            );
+          }
+
+          Widget modeChip(String label, String value, IconData icon) {
+            final selected = mode == value;
+            return ChoiceChip(
+              avatar: Icon(
+                icon,
+                size: 16,
+                color: selected ? Colors.white : Colors.black54,
+              ),
+              label: Text(label),
+              selected: selected,
+              onSelected: (_) async {
+                setStateSB(() => mode = value);
+                await reload(setStateSB);
+              },
+            );
+          }
+
+          Widget paymentTile(Map<String, dynamic> p) {
+            final status = (p['status'] ?? '').toString();
+            final isPending = status == 'pending';
+
+            final cid = (p['client_id'] ?? '').toString();
+            final cname = (p['client_name'] ?? cid).toString();
+            final amt = _fmtMoney(p['amount']);
+
+            final due = (p['due_date'] ?? '').toString();
+            final rec = (p['received_date'] ?? '').toString();
+            final note = (p['note'] ?? '').toString().trim();
+
+            final dateLine = isPending ? 'Due: $due' : 'Received: $rec';
+            final overdue = isPending && due.isNotEmpty && isOverdue(due);
+
+            return Card(
+              child: ListTile(
+                leading: Icon(
+                  isPending ? Icons.schedule : Icons.check_circle,
+                  color: isPending
+                      ? (overdue ? Colors.redAccent : Colors.orange)
+                      : Colors.green,
+                ),
+                title: Text('$cname — Rs $amt'),
+                subtitle: Text(note.isEmpty ? dateLine : '$dateLine\n$note'),
+                isThreeLine: note.isNotEmpty,
+                trailing: Wrap(
+                  spacing: 4,
+                  children: [
+                    IconButton(
+                      tooltip: 'Open client payments',
+                      icon: const Icon(Icons.open_in_new),
+                      onPressed: () async {
+                        await _openPaymentsDialog({
+                          'id': cid,
+                          'full_name': cname,
+                        });
+                        await reload(setStateSB);
+                      },
+                    ),
+                    IconButton(
+                      tooltip: 'Edit',
+                      icon: const Icon(Icons.edit, color: Colors.blue),
+                      onPressed: () async {
+                        await _openEditPaymentDialog(p);
+                        await reload(setStateSB);
+                      },
+                    ),
+                    if (isPending)
+                      IconButton(
+                        tooltip: 'Mark received',
+                        icon: const Icon(
+                          Icons.check_circle,
+                          color: Colors.green,
+                        ),
+                        onPressed: () async {
+                          await _openMarkReceivedDialog(p);
+                          await reload(setStateSB);
+                        },
+                      ),
+                    IconButton(
+                      tooltip: 'Delete',
+                      icon: const Icon(Icons.delete, color: Colors.redAccent),
+                      onPressed: () async {
+                        await _deletePayment((p['id'] ?? '').toString());
+                        await reload(setStateSB);
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }
+
+          return AlertDialog(
+            title: const Text('Payments — Date range filter'),
+            content: SizedBox(
+              width: 860,
+              height: 620,
+              child: loading
+                  ? const Center(child: CircularProgressIndicator())
+                  : Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Wrap(
+                          spacing: 12,
+                          runSpacing: 12,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            dateBox('Start', _dateOnly(start), pickStart),
+                            dateBox('End', _dateOnly(end), pickEnd),
+                            modeChip('Pending', 'pending', Icons.schedule),
+                            modeChip(
+                              'Received',
+                              'received',
+                              Icons.check_circle_outline,
+                            ),
+                            modeChip('Both', 'both', Icons.view_list),
+                            IconButton(
+                              tooltip: 'Refresh',
+                              icon: const Icon(Icons.refresh),
+                              onPressed: () => reload(setStateSB),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Container(
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  border: Border.all(
+                                    color: Colors.orange.withOpacity(0.4),
+                                  ),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Text(
+                                  'Pending: Rs ${_fmtMoney(pendingTotal)} (${pending.length})',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Container(
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  border: Border.all(
+                                    color: Colors.green.withOpacity(0.4),
+                                  ),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Text(
+                                  'Received: Rs ${_fmtMoney(receivedTotal)} (${received.length})',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+
+                        const SizedBox(height: 10),
+                        const Divider(),
+                        const SizedBox(height: 6),
+
+                        Expanded(
+                          child: ListView(
+                            children: [
+                              if (mode == 'pending' || mode == 'both') ...[
+                                const Text(
+                                  'Pending',
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                                const SizedBox(height: 6),
+                                if (pending.isEmpty)
+                                  const Text(
+                                    'No pending payments in this range.',
+                                    style: TextStyle(color: Colors.black54),
+                                  )
+                                else
+                                  ...pending.map(paymentTile),
+                                const SizedBox(height: 14),
+                                const Divider(),
+                                const SizedBox(height: 6),
+                              ],
+                              if (mode == 'received' || mode == 'both') ...[
+                                const Text(
+                                  'Received',
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                                const SizedBox(height: 6),
+                                if (received.isEmpty)
+                                  const Text(
+                                    'No received payments in this range.',
+                                    style: TextStyle(color: Colors.black54),
+                                  )
+                                else
+                                  ...received.map(paymentTile),
+                              ],
+                            ],
                           ),
                         ),
                       ],
