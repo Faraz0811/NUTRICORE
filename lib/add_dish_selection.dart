@@ -18,6 +18,7 @@ import 'dart:html' as html; // ignore: avoid_web_libraries_in_flutter
 import 'dart:async';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
+import 'production_summary_page.dart';
 
 class AddDishSelectionPage extends StatefulWidget {
   final bool clientLock;
@@ -1779,6 +1780,25 @@ class _AddDishSelectionPageState extends State<AddDishSelectionPage> {
             tooltip: 'Reload data',
             onPressed: _loadDishes,
           ),
+          if (!widget.clientLock)
+            IconButton(
+              tooltip: "Production Summary (Today's Menu)",
+              icon: const Icon(Icons.construction),
+              onPressed: () async {
+                if (DayMenuState.dishIds.isEmpty) {
+                  _toast("Today's menu is empty — add dishes first.");
+                  return;
+                }
+
+                await Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => ProductionSummaryPage(
+                      dishIds: DayMenuState.dishIds.toList(),
+                    ),
+                  ),
+                );
+              },
+            ),
           IconButton(
             tooltip: 'Export Dish List (PDF)',
             icon: const Icon(Icons.picture_as_pdf),
