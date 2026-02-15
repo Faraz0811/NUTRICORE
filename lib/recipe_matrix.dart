@@ -70,6 +70,38 @@ class _RecipeMatrixPageState extends State<RecipeMatrixPage> {
   bool _matrixLoaded = false;
 
   String _pairKey(String dishId, String ingId) => '$dishId::$ingId';
+  // ======================================================
+  // NUTRITION TOTALS (Dish-level columns in the matrix)
+  // Pulled from v_dishes_for_app (same as dish page)
+  // Values shown are TOTALS for "Entry servings"
+  // ======================================================
+  static const List<_MacroCol> _macroCols = [
+    _MacroCol(field: 'cal_per_serv', header: 'kcal', decimals: 0),
+    _MacroCol(field: 'protein_per_serv', header: 'P (g)', decimals: 1),
+    _MacroCol(field: 'carbs_per_serv', header: 'C (g)', decimals: 1),
+    _MacroCol(field: 'fat_per_serv', header: 'F (g)', decimals: 1),
+    _MacroCol(field: 'sodium_mg_per_serv', header: 'Na (mg)', decimals: 0),
+  ];
+
+  // Quick lookup caches (avoid linear searches in big selections)
+  final Map<String, Map<String, dynamic>> _dishById = {};
+  final Map<String, Map<String, dynamic>> _ingById = {};
+
+  double _num(dynamic v) {
+    if (v == null) return 0.0;
+    if (v is num) return v.toDouble();
+    return double.tryParse(v.toString()) ?? 0.0;
+  }
+
+  double _dishPerServ(String dishId, String field) {
+    return _num(_dishById[dishId]?[field]);
+  }
+
+  String _dishMacroText(String dishId, _MacroCol col) {
+    final entryServ = _entryServings <= 0 ? 1 : _entryServings;
+    final total = _dishPerServ(dishId, col.field) * entryServ;
+    return total.toStringAsFixed(col.decimals);
+  }
 
   @override
   void initState() {
@@ -164,10 +196,27 @@ class _RecipeMatrixPageState extends State<RecipeMatrixPage> {
       final dishRows = await _sb
           .from('v_dishes_for_app')
           .select(
-            'id, name, total_servings, chef_names, meal_types, cuisine_tags',
+            'id, name, total_servings, chef_names, meal_types, cuisine_tags, '
+            'cal_per_serv, protein_per_serv, carbs_per_serv, fat_per_serv, '
+            'fiber_per_serv, sodium_mg_per_serv, calcium_mg_per_serv, iron_mg_per_serv',
           )
           .order('name', ascending: true);
+
       _allDishes = List<Map<String, dynamic>>.from(dishRows as List);
+
+      // Cache dish rows by id (fast lookup for names + macros)
+      _dishById
+        ..clear()
+        ..addEntries(
+          _allDishes
+              .map((d) {
+                final id = (d['id'] ?? '').toString();
+                return MapEntry(id, d);
+              })
+              .where((e) => e.key.isNotEmpty),
+        );
+
+      // Dish id -> dish total_servings
       _dishServingsById
         ..clear()
         ..addEntries(
@@ -180,6 +229,7 @@ class _RecipeMatrixPageState extends State<RecipeMatrixPage> {
             return MapEntry(id, s <= 0 ? 1 : s);
           }),
         );
+
       // Ingredients from your ingredients table
       final ingRows = await _sb
           .from('ingredients_uuid')
@@ -190,9 +240,20 @@ class _RecipeMatrixPageState extends State<RecipeMatrixPage> {
 
       _allIngredients = List<Map<String, dynamic>>.from(ingRows as List);
 
+      // Cache ingredients by id (fast lookup for header names)
+      _ingById
+        ..clear()
+        ..addEntries(
+          _allIngredients
+              .map((r) {
+                final id = (r['id'] ?? '').toString();
+                return MapEntry(id, r);
+              })
+              .where((e) => e.key.isNotEmpty),
+        );
+
       _buildOptionsFromData();
 
-      // keep UI reactive
       if (!mounted) return;
       setState(() {});
     } catch (e) {
@@ -613,7 +674,7 @@ class _RecipeMatrixPageState extends State<RecipeMatrixPage> {
       );
 
     // ✅ Chunk ingredient columns so PDF stays readable
-    const int maxIngColsPerPage = 8; // adjust if needed
+    const int maxIngColsPerPage = 7; // macros are added too
 
     final pdf = pw.Document();
     final now = DateTime.now();
@@ -637,13 +698,24 @@ class _RecipeMatrixPageState extends State<RecipeMatrixPage> {
       );
 
       // Build table rows for this chunk
-      final headers = <String>['Dish', ...chunk.map(_ingNameById)];
+      final headers = <String>[
+        'Dish',
+        ..._macroCols.map((c) => c.header),
+        ...chunk.map(_ingNameById),
+      ];
+
       final data = <List<String>>[];
 
       for (final dishId in dishIds) {
         final row = <String>[];
         row.add(_dishNameById(dishId));
 
+        // Macros (totals for entry servings)
+        for (final mc in _macroCols) {
+          row.add(_dishMacroText(dishId, mc));
+        }
+
+        // Ingredient quantities
         for (final ingId in chunk) {
           final stored = _qtyByPair[_pairKey(dishId, ingId)];
           final dishServ = (_dishServingsById[dishId] ?? 1);
@@ -654,6 +726,7 @@ class _RecipeMatrixPageState extends State<RecipeMatrixPage> {
 
           row.add(display == null ? '' : display.toStringAsFixed(3));
         }
+
         data.add(row);
       }
 
@@ -669,12 +742,12 @@ class _RecipeMatrixPageState extends State<RecipeMatrixPage> {
             pw.SizedBox(height: 4),
             pw.Text('Exported: $now', style: const pw.TextStyle(fontSize: 9)),
             pw.Text(filterSummary, style: const pw.TextStyle(fontSize: 9)),
-            pw.SizedBox(height: 10),
+            pw.SizedBox(height: 8),
             pw.Text(
-              'Entry servings: $_entryServings',
+              'Entry servings: $_entryServings  •  Macros shown are totals for entry servings',
               style: const pw.TextStyle(fontSize: 9),
             ),
-
+            pw.SizedBox(height: 10),
             pw.Table.fromTextArray(
               headers: headers,
               data: data,
@@ -714,15 +787,12 @@ class _RecipeMatrixPageState extends State<RecipeMatrixPage> {
       html.Url.revokeObjectUrl(url);
     });
 
-    _toast('PDF downloaded. Send on WhatsApp as a document.');
+    _toast('PDF downloaded (includes macros).');
   }
 
   String _dishNameById(String id) {
-    final m = _allDishes.firstWhere(
-      (d) => (d['id'] ?? '').toString() == id,
-      orElse: () => <String, dynamic>{},
-    );
-    return (m['name'] ?? 'Dish').toString();
+    final m = _dishById[id];
+    return (m?['name'] ?? 'Dish').toString();
   }
 
   // ---------- Web download helper ----------
@@ -767,10 +837,11 @@ class _RecipeMatrixPageState extends State<RecipeMatrixPage> {
 
     final lines = <String>[];
 
-    // Header
+    // Header: Dish + Macros + Ingredients
     lines.add(
       [
         _safeTsv('Dish'),
+        ..._macroCols.map((c) => _safeTsv(c.header)),
         ...ingIds.map((id) => _safeTsv(_ingNameById(id))),
       ].join('\t'),
     );
@@ -780,6 +851,12 @@ class _RecipeMatrixPageState extends State<RecipeMatrixPage> {
       final row = <String>[];
       row.add(_safeTsv(_dishNameById(dishId)));
 
+      // Macro totals for entry servings
+      for (final mc in _macroCols) {
+        row.add(_dishMacroText(dishId, mc));
+      }
+
+      // Ingredient quantities
       for (final ingId in ingIds) {
         final key = _pairKey(dishId, ingId);
         final stored = _qtyByPair[key];
@@ -849,10 +926,11 @@ class _RecipeMatrixPageState extends State<RecipeMatrixPage> {
 
     final lines = <String>[];
 
-    // Header: Dish + ingredient columns
+    // Header: Dish + Macros + Ingredients
     lines.add(
       [
         _csvEscape('Dish'),
+        ..._macroCols.map((c) => _csvEscape(c.header)),
         ...ingIds.map((id) => _csvEscape(_ingNameById(id))),
       ].join(','),
     );
@@ -862,6 +940,12 @@ class _RecipeMatrixPageState extends State<RecipeMatrixPage> {
       final row = <String>[];
       row.add(_csvEscape(_dishNameById(dishId)));
 
+      // Macro totals for entry servings
+      for (final mc in _macroCols) {
+        row.add(_dishMacroText(dishId, mc));
+      }
+
+      // Ingredient quantities
       for (final ingId in ingIds) {
         final key = _pairKey(dishId, ingId);
         final stored = _qtyByPair[key];
@@ -880,15 +964,12 @@ class _RecipeMatrixPageState extends State<RecipeMatrixPage> {
     final csv = lines.join('\n');
 
     await Clipboard.setData(ClipboardData(text: csv));
-    _toast('Matrix CSV copied. Paste into Excel/Google Sheets and email it.');
+    _toast('Matrix CSV copied (includes macros). Paste into Excel/Sheets.');
   }
 
   String _ingNameById(String id) {
-    final m = _allIngredients.firstWhere(
-      (r) => (r['id'] ?? '').toString() == id,
-      orElse: () => <String, dynamic>{},
-    );
-    return (m['ingredient_name'] ?? 'Ingredient').toString();
+    final m = _ingById[id];
+    return (m?['ingredient_name'] ?? 'Ingredient').toString();
   }
 
   // ------------------------------
@@ -932,13 +1013,20 @@ class _RecipeMatrixPageState extends State<RecipeMatrixPage> {
         ).toLowerCase().compareTo(_ingNameById(b).toLowerCase()),
       );
 
-    const double leftColWidth = 240; // fixed dish column
+    // widths
+    // widths
+    const double dishColWidth = 240;
+    const double macroColWidth = 92;
+    const double rightBorderWidth = 1; // BorderSide default width is 1.0
+
+    // ✅ Add 1px because the right border consumes layout space
+    final double leftColWidth =
+        dishColWidth + (_macroCols.length * macroColWidth) + rightBorderWidth;
+
     const double cellWidth = 140; // each ingredient column
     const double rowHeight = 44;
-
     final gridWidth = ingIds.length * cellWidth;
 
-    // ✅ Header stays visible; left column stays fixed horizontally.
     return Column(
       children: [
         // ====== HEADER ROW (sticky) ======
@@ -952,18 +1040,38 @@ class _RecipeMatrixPageState extends State<RecipeMatrixPage> {
             ),
             child: Row(
               children: [
-                // top-left fixed cell
+                // top-left fixed header (Dish + Macro headers)
                 Container(
                   width: leftColWidth,
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  alignment: Alignment.centerLeft,
-                  child: const Text(
-                    'Dish ↓  /  Ingredient →',
-                    style: TextStyle(fontWeight: FontWeight.w700),
+                  decoration: const BoxDecoration(
+                    border: Border(right: BorderSide(color: Colors.black12)),
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: dishColWidth,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        alignment: Alignment.centerLeft,
+                        child: const Text(
+                          'Dish ↓',
+                          style: TextStyle(fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                      for (final col in _macroCols)
+                        Container(
+                          width: macroColWidth,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          alignment: Alignment.centerRight,
+                          child: Text(
+                            col.header,
+                            style: const TextStyle(fontWeight: FontWeight.w800),
+                          ),
+                        ),
+                    ],
                   ),
                 ),
 
-                // horizontally scrollable header
+                // Ingredient headers (h-scroll)
                 Expanded(
                   child: Scrollbar(
                     controller: _mxHHeaderCtrl,
@@ -1001,11 +1109,12 @@ class _RecipeMatrixPageState extends State<RecipeMatrixPage> {
             ),
           ),
         ),
-        // ====== BODY (left fixed column + right scrollable grid) ======
+
+        // ====== BODY ======
         Expanded(
           child: Row(
             children: [
-              // Left fixed dish column (vertical scroll only)
+              // Left fixed dish+macro columns (vertical scroll only)
               SizedBox(
                 width: leftColWidth,
                 child: Scrollbar(
@@ -1017,19 +1126,47 @@ class _RecipeMatrixPageState extends State<RecipeMatrixPage> {
                     itemExtent: rowHeight,
                     itemBuilder: (_, i) {
                       final dishId = dishIds[i];
+
                       return Container(
-                        alignment: Alignment.centerLeft,
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
                         decoration: const BoxDecoration(
                           border: Border(
                             bottom: BorderSide(color: Colors.black12),
+                            right: BorderSide(color: Colors.black12),
                           ),
                           color: Colors.white,
                         ),
-                        child: Text(
-                          _dishNameById(dishId),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                        child: Row(
+                          children: [
+                            Container(
+                              width: dishColWidth,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                              ),
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                _dishNameById(dishId),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+
+                            // Nutrition totals (for entry servings)
+                            for (final col in _macroCols)
+                              Container(
+                                width: macroColWidth,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                ),
+                                alignment: Alignment.centerRight,
+                                child: Text(
+                                  _dishMacroText(dishId, col),
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                    color: Colors.deepPurple,
+                                  ),
+                                ),
+                              ),
+                          ],
                         ),
                       );
                     },
@@ -1037,7 +1174,7 @@ class _RecipeMatrixPageState extends State<RecipeMatrixPage> {
                 ),
               ),
 
-              // Right grid (horizontal + vertical)
+              // Right ingredient grid (horizontal + vertical)
               Expanded(
                 child: Scrollbar(
                   controller: _mxHBodyCtrl,
@@ -1597,4 +1734,16 @@ class _RecipeMatrixPageState extends State<RecipeMatrixPage> {
       ),
     );
   }
+}
+
+class _MacroCol {
+  final String field; // column name in v_dishes_for_app
+  final String header; // header text shown in matrix/export
+  final int decimals; // formatting
+
+  const _MacroCol({
+    required this.field,
+    required this.header,
+    required this.decimals,
+  });
 }

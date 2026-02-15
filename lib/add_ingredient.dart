@@ -9,6 +9,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'ingredient_matrix_page.dart';
+
 class AddIngredientPage extends StatefulWidget {
   final bool clientLock;
   final String? lockedClientId;
@@ -315,25 +317,28 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
       final rows = await _sb
           .from('ingredients_uuid')
           .select('''
-            id,
-            ingredient_name,
-            unit,
-            cost_per_unit,
-            vendor_id,
-            vendor_ids,
-            storage_type,
-            category,
-            categories,
-            calories,
-            protein_g,
-            carbs_g,
-            fat_g,
-            fiber_g,
-            sodium_mg,
-            calcium_mg,
-            iron_mg,
-            rating
-          ''')
+  id,
+  ingredient_name,
+  unit,
+  cost_per_unit,
+  min_purchase_label,
+  min_purchase_qty,
+  min_purchase_cost,
+  vendor_id,
+  vendor_ids,
+  storage_type,
+  category,
+  categories,
+  calories,
+  protein_g,
+  carbs_g,
+  fat_g,
+  fiber_g,
+  sodium_mg,
+  calcium_mg,
+  iron_mg,
+  rating
+''')
           .order('ingredient_name', ascending: true);
 
       _all = List<Map<String, dynamic>>.from(rows as List);
@@ -737,6 +742,17 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
     final TextEditingController costCtrl = TextEditingController(
       text: (existing?['cost_per_unit'] ?? '').toString(),
     );
+    final TextEditingController minLabelCtrl = TextEditingController(
+      text: (existing?['min_purchase_label'] ?? '').toString(),
+    );
+
+    final TextEditingController minQtyCtrl = TextEditingController(
+      text: (existing?['min_purchase_qty'] ?? '').toString(),
+    );
+
+    final TextEditingController minCostCtrl = TextEditingController(
+      text: (existing?['min_purchase_cost'] ?? '').toString(),
+    );
 
     String? category = existing?['category'];
     String? storage = existing?['storage_type'];
@@ -772,6 +788,45 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
                 ),
                 decoration: const InputDecoration(
                   labelText: 'Cost per Unit',
+                  border: OutlineInputBorder(),
+                ),
+                inputFormatters: [
+                  FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]')),
+                ],
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: minLabelCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Minimum purchase label (e.g. 1 egg / 1 bottle)',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 8),
+
+              TextField(
+                controller: minQtyCtrl,
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
+                ),
+                decoration: const InputDecoration(
+                  labelText: 'Minimum purchase qty (in the same unit as Unit)',
+                  helperText: 'Example: egg -> Unit=g, Min qty=50',
+                  border: OutlineInputBorder(),
+                ),
+                inputFormatters: [
+                  FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]')),
+                ],
+              ),
+              const SizedBox(height: 8),
+
+              TextField(
+                controller: minCostCtrl,
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
+                ),
+                decoration: const InputDecoration(
+                  labelText: 'Minimum purchase cost (Rs)',
                   border: OutlineInputBorder(),
                 ),
                 inputFormatters: [
@@ -935,6 +990,15 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
         'unit': unitCtrl.text.trim(),
         'cost_per_unit':
             double.tryParse(costCtrl.text.trim().replaceAll(',', '.')) ?? 0,
+        'min_purchase_label': minLabelCtrl.text.trim().isEmpty
+            ? null
+            : minLabelCtrl.text.trim(),
+        'min_purchase_qty': minQtyCtrl.text.trim().isEmpty
+            ? null
+            : (double.tryParse(minQtyCtrl.text.trim().replaceAll(',', '.'))),
+        'min_purchase_cost': minCostCtrl.text.trim().isEmpty
+            ? null
+            : (double.tryParse(minCostCtrl.text.trim().replaceAll(',', '.'))),
 
         // main + multi categories
         'category': mainCategory,
@@ -1039,9 +1103,23 @@ class _AddIngredientPageState extends State<AddIngredientPage> {
               icon: const Icon(Icons.close),
               onPressed: () => _toggleSelectMode(false),
             ),
+
+          // ✅ NEW: Ingredient Matrix button (admin only)
+          if (!widget.clientLock)
+            IconButton(
+              tooltip: 'Ingredient Matrix',
+              icon: const Icon(Icons.grid_on),
+              onPressed: () {
+                Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => const IngredientMatrixPage(readOnly: false),
+                  ),
+                );
+              },
+            ),
+
           IconButton(icon: const Icon(Icons.refresh), onPressed: _load),
         ],
-
         bottom: PreferredSize(
           // a bit taller now to comfortably fit filters + toolbar
           preferredSize: const Size.fromHeight(140),
